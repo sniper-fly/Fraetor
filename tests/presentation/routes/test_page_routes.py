@@ -23,9 +23,10 @@ class TestIndex:
         assert "tailwindcss" in html
 
 
-# `sound_enabled` はチェックボックス、`stt` はエンジンごとのスキーマから
-# 組み立てる専用セクションで、いずれも `SETTINGS_FIELDS` の汎用入力欄ではない。
-_FORM_EXCLUDED_FIELDS = {"sound_enabled", "stt"}
+# `sound_enabled` / `notify_empty_result` はチェックボックス、`stt` はエンジンごとの
+# スキーマから組み立てる専用セクションで、いずれも `SETTINGS_FIELDS` の
+# 汎用入力欄ではない。
+_FORM_EXCLUDED_FIELDS = {"sound_enabled", "notify_empty_result", "stt"}
 
 
 class TestSettingsTabMarkup:

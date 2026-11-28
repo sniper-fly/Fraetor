@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 from dictation import MaiSettings, SSEBroadcaster
 from dictation.application.app_state import AppState
 from dictation.application.segment_accumulator import SegmentAccumulator
-from dictation.application.transcription_queue import TranscriptionQueue
+from dictation.application.transcription_job_runner import TranscriptionJobRunner
 from dictation.domain.models import RecordingSession, TranscriptionJob
 from dictation.domain.ports import SttCapabilities, SttEnginePort
 
@@ -73,25 +73,27 @@ class TestShutdown:
         mock_shutdowner.schedule.assert_called_once_with(2.5)
 
 
-class TestShutdownWaitsForTranscriptionQueue:
+class TestShutdownWaitsForTranscriptionJobs:
     async def test_session_end_broadcasts_before_shutdown_when_job_pending(
         self,
     ) -> None:
-        """キューに処理中のジョブがある状態でshutdownしても、
+        """処理中のジョブがある状態でshutdownしても、
         session_end (履歴保存の前提) がshutdownより先に配信される。
 
         TestClientは別スレッド/別イベントループでアプリを実行するため、
-        transcription_queue の内部Queueとテストのイベントループが異なると
-        クロスループエラーになる。ここでは同一イベントループ上で
-        AppState/TranscriptionQueue を直接組み立て、ハンドラを直接呼ぶ。
+        ジョブのタスクとテストのイベントループが異なるとクロスループエラーに
+        なる。ここでは同一イベントループ上で AppState/TranscriptionJobRunner を
+        直接組み立て、ハンドラを直接呼ぶ。
         """
         broadcaster = SSEBroadcaster()
         app_state = AppState(broadcaster=broadcaster)
         accumulator = SegmentAccumulator(broadcaster)
-        transcription_queue = TranscriptionQueue(
-            app_state, accumulator, NoOpSessionFinalizationHook()
+        transcription_job_runner = TranscriptionJobRunner(
+            app_state,
+            accumulator,
+            NoOpSessionFinalizationHook(),
+            retained_sessions_fn=lambda: 4,
         )
-        transcription_queue.start()
         sub = broadcaster.subscribe()
 
         mock_stt = MagicMock(spec=SttEnginePort)
@@ -100,6 +102,7 @@ class TestShutdownWaitsForTranscriptionQueue:
             await asyncio.sleep(0.1)
 
         mock_stt.stop = slow_stop
+        mock_stt.is_stalled = False
         mock_stt.capabilities = SttCapabilities(streaming=False, post_processing=True)
         session = RecordingSession(
             id="pending-session", segments=[], started_at=datetime.now(tz=UTC)
@@ -110,12 +113,12 @@ class TestShutdownWaitsForTranscriptionQueue:
             event_queue=asyncio.Queue(),
             timed_out=False,
         )
-        await transcription_queue.enqueue(job)
+        await transcription_job_runner.submit(job)
 
         request = MagicMock()
         request.app.state.app_state = app_state
         request.app.state.recording_session_service = AsyncMock()
-        request.app.state.transcription_queue = transcription_queue
+        request.app.state.transcription_job_runner = transcription_job_runner
         request.app.state.shutdowner = MagicMock()
         request.app.state.settings_repository = InMemorySettingsRepository(
             DynamicSettings(stt=SttSettings(mai=MaiSettings(timeout_sec=1)))
@@ -132,4 +135,4 @@ class TestShutdownWaitsForTranscriptionQueue:
         assert "shutdown" in events
         assert events.index("session_end") < events.index("shutdown")
 
-        await transcription_queue.shutdown(timeout=1)
+        await transcription_job_runner.shutdown(timeout=1)

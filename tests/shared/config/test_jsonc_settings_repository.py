@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import json5
-from dictation import MaiSettings
+from dictation import MaiSettings, SttRetryPolicy
 
 from src.shared.config.dynamic_settings import DynamicSettings, SttSettings
 from src.shared.config.jsonc_settings_repository import JsoncSettingsRepository
@@ -125,6 +125,24 @@ class TestLoadOrCreate:
             settings = JsoncSettingsRepository(path).get()
 
         assert settings.sse_keepalive_sec == 30
+        assert caplog.text == ""
+
+    def test_file_saved_before_retry_settings_reads_defaults(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """リトライ設定の追加前に保存された設定ファイルも、既定値で補って読める。"""
+        path = tmp_path / "settings.jsonc"
+        path.write_text(
+            '{"stt": {"engine": "mai", "mai": {"timeout_sec": 30}}}',
+            encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            settings = JsoncSettingsRepository(path).get()
+
+        assert settings.stt.mai.timeout_sec == 30
+        assert settings.stt.retry == SttRetryPolicy()
+        assert settings.notify_empty_result is True
         assert caplog.text == ""
 
     def test_cross_field_violation_resets_only_related_fields(

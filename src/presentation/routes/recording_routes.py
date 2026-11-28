@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from dictation.application.recording_session_service import (
         RecordingSessionService,
     )
+    from dictation.application.transcription_job_runner import (
+        TranscriptionJobRunner,
+    )
 
     from src.shared.config.ports import SettingsRepositoryPort
 
@@ -57,3 +60,17 @@ async def toggle_recording(request: Request) -> dict[str, bool]:
     else:
         await recording_session_service.start_session()
     return {"recording": app_state.recording}
+
+
+@router.post("/api/sessions/{session_id}/retry")
+async def retry_session(session_id: str, request: Request) -> dict[str, bool]:
+    """止まったカードを、止まった区間から送り直す。
+
+    受け付けたかどうかだけを返す。状態の切り替え (文字起こし中・確定・再び
+    失敗) は SSE で配信される。保持期限切れ・実行中・未知のセッションは
+    受け付けない (`accepted=false`)。
+    """
+    transcription_job_runner: TranscriptionJobRunner = (
+        request.app.state.transcription_job_runner
+    )
+    return {"accepted": transcription_job_runner.retry(session_id)}

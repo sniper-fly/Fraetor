@@ -14,7 +14,7 @@ from dictation import (
     SSEBroadcaster,
     SttCredentials,
     SttEventRelay,
-    TranscriptionQueue,
+    TranscriptionJobRunner,
     create_audio_capture,
     create_vad,
 )
@@ -113,6 +113,17 @@ def _dynamic_float_fn(
     return lambda: getattr(settings_repository.get(), attr)
 
 
+def _herdr_slot_count_fn(
+    settings_repository: SettingsRepositoryPort,
+) -> Callable[[], int]:
+    """失敗したカードの音声を保持する件数として、Herdr のスロット数を都度読む。
+
+    画面に並ぶ直近のカード (= Herdr のスロット数) のうち、失敗したものだけを
+    手動再試行できるようにする。
+    """
+    return lambda: settings_repository.get().herdr_slot_count
+
+
 def _stt_credentials(secrets: Secrets) -> SttCredentials:
     return SttCredentials(
         mai_endpoint=secrets.mai_endpoint,
@@ -151,6 +162,7 @@ def _stt_engine_factory(
             credentials=credentials,
             sample_rate=sample_rate,
             settings_fn=lambda: getattr(settings_repository.get().stt, engine),
+            retry_policy_fn=lambda: settings_repository.get().stt.retry,
             latency_hook=latency_hook,
         )
 
@@ -269,11 +281,14 @@ class Container(containers.DeclarativeContainer):
         DictationSessionFinalizationAdapter, pending_store=pending_session_store
     )
 
-    transcription_queue = providers.Singleton(
-        TranscriptionQueue,
+    transcription_job_runner = providers.Singleton(
+        TranscriptionJobRunner,
         app_state=app_state,
         accumulator=segment_accumulator,
         finalization_hook=dictation_finalization_adapter,
+        retained_sessions_fn=providers.Callable(
+            _herdr_slot_count_fn, settings_repository
+        ),
     )
 
     recording_session_service = providers.Singleton(
@@ -281,7 +296,7 @@ class Container(containers.DeclarativeContainer):
         app_state=app_state,
         audio_pipeline=audio_pipeline_coordinator,
         event_relay=stt_event_relay,
-        transcription_queue=transcription_queue,
+        transcription_runner=transcription_job_runner,
         max_session_duration_sec_fn=providers.Callable(
             _dynamic_float_fn, settings_repository, "max_session_duration_sec"
         ),

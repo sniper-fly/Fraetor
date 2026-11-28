@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from dictation.domain.stt_settings import GeminiSettings, MaiSettings
+from dictation.domain.stt_settings import GeminiSettings, MaiSettings, SttRetryPolicy
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -18,6 +18,8 @@ class SttSettings(BaseModel):
     engine: Literal["mai", "gemini"] = "mai"
     mai: MaiSettings = MaiSettings()
     gemini: GeminiSettings = GeminiSettings()
+    # 自動リトライの方針はエンジン共通 (選択中のエンジンに関わらず同じ値を使う)
+    retry: SttRetryPolicy = SttRetryPolicy()
 
     @property
     def timeout_sec(self) -> float:
@@ -52,6 +54,9 @@ class DynamicSettings(BaseModel):
     sound_volume: float = Field(default=0.3, ge=0.0, le=1.0)
 
     herdr_slot_count: int = Field(default=4, gt=0)
+
+    # 全区間が成功したのに認識結果が空だったカードを消すとき、トーストで知らせるか
+    notify_empty_result: bool = True
 
     @model_validator(mode="after")
     def _validate_silence_thresholds(self) -> DynamicSettings:

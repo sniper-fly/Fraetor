@@ -47,9 +47,16 @@ _FIELD_COMMENTS = {
     "stt.gemini.location": "Vertex AI のロケーション (global / us / eu)",
     "stt.gemini.language_code": "言語コード (例: ja-JP)",
     "stt.gemini.timeout_sec": "1リクエストのタイムアウト (秒)",
+    "stt.retry": "STT の送信に失敗したときの自動リトライ (エンジン共通)",
+    "stt.retry.max_retries": "1区間あたりの自動リトライ回数 (初回の送信を含まない)",
+    "stt.retry.segment_deadline_sec": (
+        "1区間の文字起こし上限時間 (秒、リトライ込み)。"
+        "各送信はタイムアウトとこの上限の残りの短い方で打ち切る"
+    ),
     "proofread_timeout_sec": "Gemini による校正のタイムアウト (秒)",
     "shutdown_delay_sec": "終了リクエスト受付からプロセス終了までの遅延 (秒)",
     "sse_keepalive_sec": "SSE のキープアライブ送信間隔 (秒)",
+    "notify_empty_result": "認識結果が空でカードを消したとき、トーストで知らせるか",
 }
 
 # 複数項目の関係で検証される制約 (model_validator) は、どの項目が原因か
