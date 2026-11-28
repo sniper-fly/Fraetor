@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from typing import TYPE_CHECKING
 
 import httpx
+import pytest
 
 from tests.e2e.helpers import iter_sse_events
 
@@ -244,6 +246,14 @@ class TestFileAudioAndVad:
 
 
 class TestAudioDeviceFailure:
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason=(
+            "デバイスを壊す手段が ALSA_CONFIG_PATH (Linux の ALSA) で、"
+            "macOS の CoreAudio には効かない。error 配信の経路は fraetor-dictation の"
+            "単体テスト test_stream_open_failure_broadcasts_error で確かめる"
+        ),
+    )
     async def test_missing_audio_device_broadcasts_error(
         self, fraetor_server_with_broken_audio: str
     ) -> None:
