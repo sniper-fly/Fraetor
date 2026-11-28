@@ -1,5 +1,7 @@
 # 0003: 意図翻訳レイヤーのシステムプロンプトがコードエディタ以外の画面に未対応
 
+> 2026-11: スクリーンショットによる意図翻訳は Fraetor から削除した(`src/intent_translation/` ごと)。本書は当時の記録として残す。将来は VS Code / Chrome 拡張などの専用の材料取得で作り直す。タイミングの口はライブラリのフックにある。
+
 ## 現状
 
 `src/shared/config/settings.py` の `_DEFAULT_INTENT_TRANSLATION_PROMPT`(意図翻訳レイヤーが

@@ -110,6 +110,23 @@ class TestLoadOrCreate:
         assert settings.sse_keepalive_sec == 30
         assert settings.stt == DynamicSettings().stt
 
+    def test_removed_intent_translation_keys_are_ignored(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """意図翻訳の削除前に保存された設定ファイルも、警告なしで読める。"""
+        path = tmp_path / "settings.jsonc"
+        path.write_text(
+            '{"intent_translation_enabled": true, "screenshot_monitor_index": 2,'
+            ' "intent_translation_timeout_sec": 30, "sse_keepalive_sec": 30}',
+            encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            settings = JsoncSettingsRepository(path).get()
+
+        assert settings.sse_keepalive_sec == 30
+        assert caplog.text == ""
+
     def test_cross_field_violation_resets_only_related_fields(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

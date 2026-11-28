@@ -62,8 +62,8 @@ FastAPIルートへの`@inject`+`Provide[]`wiringは使用しない(mypy strict
 importパッケージ名は`dictation`(`src.dictation`ではない)。
 `SegmentLifecycleHookPort`/`RecognizedTextTransformPort`/
 `SessionFinalizationHookPort`等のポートはこのライブラリのdomain層に
-定義されており、Fraetor側の実装(`intent_translation`/`transcript_history`)
-がアダプタとして接続する。
+定義されており、Fraetor側の実装(`transcript_history`等)がアダプタとして接続する
+(`SegmentLifecycleHookPort`/`RecognizedTextTransformPort`は現在未接続)。
 
 dictation自体の改良(バグ修正・機能追加)はこのリポジトリではなく
 fraetor-dictationリポジトリ側で行う。ローカルのクローン先は

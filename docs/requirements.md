@@ -23,7 +23,7 @@
 | 機能1 無音区間による逐次文字起こし | 実装済み | `SegmentSilenceMonitor` による逐次flush(2026-08-15〜16) |
 | 機能2 Vim キーバインド対応エディタ | **未実装** | 該当コードなし |
 | 機能3 Herdr 連携によるコピペ不要の送信 | 実装済み | `src/shared/herdr/`(2026-08-18〜24) |
-| 機能4 意図翻訳レイヤー | 実装済み | `src/intent_translation/`(2026-08-18〜22)。プロンプトの画面種別対応は `docs/issues/0003` に課題あり |
+| 機能4 意図翻訳レイヤー | **削除済み** | スクリーンショット方式は遅く不正確で汎用性が無いため 2026-11 に削除。将来は VS Code / Chrome 拡張などの専用の材料取得で作り直す。タイミングの口はライブラリのフック(`SegmentLifecycleHookPort` 等)にある |
 | 機能5 ストリーミングモード | **未実装** | 該当コードなし |
 | 複数STTの選択・応答時間の統計・録音の効果音 | 実装済み | `stt.engine` で MAI / Gemini を選択、`src/stt_stats/`、`index.html` の統計タブと Web Audio(2026-10)。Bedrock Voxtral は音声が使えず見送り(`docs/issues/0005`)。設計は `design.md` の「STT応答時間の計測」「効果音」 |
 

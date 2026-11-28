@@ -478,7 +478,7 @@ GEMINI_MODEL = "gemini-3.1-flash-lite-preview"  # 校正用モデル
 
 `src/` は Domain / Application / Infrastructure / Presentation の4層構成を
 取る。境界づけられたコンテキストは単一で、内部を `transcript_history`
-(確定履歴CRUD) / `proofreading` (校正) / `intent_translation` (意図翻訳) の
+(確定履歴CRUD) / `proofreading` (校正) / `stt_stats` (STT応答時間の統計) の
 モジュールに分割し、各モジュール内をレイヤー化する
 (`shared/` は横断的インフラ、`presentation/` はHTTP層)。
 
@@ -487,7 +487,7 @@ GEMINI_MODEL = "gemini-3.1-flash-lite-preview"  # 校正用モデル
 切り出した (importパッケージ名は `dictation`)。ライブラリ内部も同じ
 Domain / Application / Infrastructure の3層構成で、Fraetor側からは
 `containers.py` でのみ組み立てる。Fraetor固有の振る舞いは、ライブラリが
-公開するポートを `transcript_history` / `intent_translation` 側のアダプタが
+公開するポートを `transcript_history` 等のアダプタが
 実装して接続する (下記「dictationライブラリとの接続点」参照)。
 
 ```
@@ -520,7 +520,7 @@ presentation/           # FastAPIルート・スキーマ (HTTP変換のみ)
 
 | ライブラリのポート | Fraetor側の実装 | 役割 |
 |---|---|---|
-| `SegmentLifecycleHookPort` / `RecognizedTextTransformPort` | `intent_translation.IntentTranslationDictationAdapter` | 発話区切りの通知・認識テキストの意図翻訳 (任意) |
+| `SegmentLifecycleHookPort` / `RecognizedTextTransformPort` | (未接続) | 発話区切りの通知・認識テキストの変換 (任意)。スクリーンショットによる意図翻訳は削除した。将来は VS Code / Chrome 拡張などの専用の材料取得で作り直す。タイミングの口はライブラリのフックにある |
 | `SessionFinalizationHookPort` | `transcript_history.DictationSessionFinalizationAdapter` | 文字起こし完了時に `FinalizedSession` へ変換し `PendingSessionStore` に積む (必須) |
 
 動的設定 (`DynamicSettings`) はライブラリに渡さず、`containers.py` が
