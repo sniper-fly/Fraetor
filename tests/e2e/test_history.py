@@ -101,7 +101,7 @@ class TestOverlappingSessions:
                         if len(session_ids) == 2:
                             return
 
-            # A: トグルON→OFF (文字起こしはTranscriptionQueueにenqueueされ未完了のまま)
+            # A: トグルON→OFF (TranscriptionJobRunnerで文字起こし中のまま)
             await client.post("/api/toggle-recording")
             await asyncio.sleep(2)  # FileAudioCaptureが音声データを読み込む時間を確保
             await client.post("/api/toggle-recording")
