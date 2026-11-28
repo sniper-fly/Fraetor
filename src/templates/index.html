@@ -118,7 +118,8 @@ function switchTab(tab) {
 // --- 効果音 (Web Audio の合成音。素材ファイルは使わない) ---
 // 開始=上昇2音、停止=下降2音で、聞き分けられるようにする。
 // 設定 (sound_enabled / sound_volume) は loadedSettings (設定タブを開くと読み込み)
-// ではなく起動時に /api/settings から取り、設定の保存時に更新する。
+// ではなく起動時に /api/settings から取り、設定の保存時に更新する
+// (refreshRuntimeSettings。notify_empty_result も同じ)。
 let audioCtx = null;
 let soundSettings = { enabled: true, volume: 0.3 };
 let lastRecording = null;
@@ -126,6 +127,14 @@ let lastRecording = null;
 function refreshSoundSettings(settings) {
   soundSettings = { enabled: settings.sound_enabled, volume: settings.sound_volume };
   updateSoundLockedIndicator();
+}
+
+// 結果が空のブロックを消すときのトースト。起動時と設定の保存時に更新する。
+let notifyEmptyResult = true;
+
+function refreshRuntimeSettings(settings) {
+  refreshSoundSettings(settings);
+  notifyEmptyResult = settings.notify_empty_result !== false;
 }
 
 // 効果音が有効なのに AudioContext が動いていないときだけ 🔇 を出す。
@@ -202,6 +211,7 @@ function updateRecordingUI(recording) {
 
 let copyToastTimeoutId = null;
 
+// エラーは例外メッセージを読めるよう、通常より長く表示する。
 function showToast(message, isError = false) {
   const toast = document.getElementById('copy-toast');
   toast.textContent = message;
@@ -210,7 +220,7 @@ function showToast(message, isError = false) {
   clearTimeout(copyToastTimeoutId);
   copyToastTimeoutId = setTimeout(() => {
     toast.classList.add('opacity-0');
-  }, 1500);
+  }, isError ? 6000 : 1500);
 }
 
 async function copyToClipboard(text, message = 'コピーしました') {
@@ -263,10 +273,13 @@ function escapeAttr(text) {
 // --- セッションごとの表示ブロック ---
 // 各要素: { id, text, ended, finalized, herdrRequested, herdrSendConfirmed,
 //           herdrAutoSendAttempted, targetPaneId, targetPaneLabel, selectedPaneId,
-//           proofreadSucceeded }
+//           proofreadSucceeded, failed, retryExpired, retriedManually,
+//           statusKind, statusText }
 // 直近 maxBlocks 件 (新しいものが上) をブロックとして同時表示する。
-// 完了順に1件ずつ校正→finalize-sessionを行い、finalized化されたブロックは
+// 古いものから順に1件ずつ校正→finalize-sessionを行い、finalized化されたブロックは
 // 手動送信ボタンが有効になる (Herdr確定済みなら自動送信も走る)。
+// failed (文字起こしが止まって手動再試行待ち) のブロックは確定せずに飛ばし、
+// 後ろのブロックの確定を止めない。statusKind は 'retrying' | 'error' | 'expired' | null。
 let sessionQueue = [];
 let finalizing = false;
 let maxBlocks = 4; // 起動時に /api/settings の herdr_slot_count で上書きする
@@ -286,6 +299,11 @@ function getOrCreateSession(id, opts = {}) {
       targetPaneLabel: opts.targetPaneLabel ?? null,
       selectedPaneId: null,
       proofreadSucceeded: true,
+      failed: false,
+      retryExpired: false,
+      retriedManually: false,
+      statusKind: null,
+      statusText: '',
     };
     sessionQueue.push(session);
     syncBlocks();
@@ -293,8 +311,10 @@ function getOrCreateSession(id, opts = {}) {
   return session;
 }
 
+// 失敗したブロックも押し出す (画面に固定しない)。音声の保持はサーバー側が
+// 同じ件数で判断し、外れたものには retry_expired が届く。
 function evictOldBlocks() {
-  while (sessionQueue.length > maxBlocks && sessionQueue[0].finalized) {
+  while (sessionQueue.length > maxBlocks && (sessionQueue[0].finalized || sessionQueue[0].failed)) {
     sessionQueue.shift();
   }
 }
@@ -305,30 +325,68 @@ function blockHtml(session) {
     : '未検出 (クリップボードのみ)';
   return `
     <div data-session-id="${escapeAttr(session.id)}" id="block-${session.id}" class="bg-gray-800 rounded">
-      <textarea id="block-textarea-${session.id}"
+      <textarea id="block-textarea-${session.id}" oninput="onBlockTextareaInput('${session.id}')"
         class="w-full bg-gray-800 text-gray-100 font-mono text-sm p-3 rounded-t border border-gray-700 focus:outline-none focus:border-blue-500 resize-y"
         rows="4" placeholder="待機中...">${escapeHtml(session.text)}</textarea>
       <div id="block-interim-${session.id}"
         class="border border-t-0 border-gray-700 p-3 min-h-[2rem] font-mono text-sm text-gray-400"></div>
+      <div id="block-status-${session.id}"
+        class="hidden border border-t-0 border-gray-700 px-3 py-2 text-xs break-all"></div>
       <div class="flex items-center justify-between gap-2 border border-t-0 border-gray-700 rounded-b p-2">
         <select id="block-select-${session.id}" onfocus="loadHerdrOptions('${session.id}')"
           onchange="onBlockSelectChange('${session.id}')"
           class="flex-1 min-w-0 bg-gray-900 text-gray-100 text-xs px-2 py-1 rounded border border-gray-700 focus:outline-none focus:border-blue-500">
           <option value="${escapeAttr(session.targetPaneId ?? '')}">${escapeHtml(paneLabel)}</option>
         </select>
+        <button id="block-retry-${session.id}" onclick="retryBlock('${session.id}')"
+          class="hidden px-3 py-1 rounded text-xs font-medium shrink-0">再試行</button>
         <button id="block-send-${session.id}" onclick="manualSendBlock('${session.id}')"
           class="px-3 py-1 rounded text-xs font-medium shrink-0">送信</button>
       </div>
     </div>`;
 }
 
-function updateBlockSendButton(session) {
-  const btn = document.getElementById(`block-send-${session.id}`);
-  if (!btn) return;
-  btn.disabled = !session.finalized;
-  btn.className = session.finalized
-    ? 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-blue-600 hover:bg-blue-700 text-white'
-    : 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-gray-700 text-gray-500 cursor-not-allowed';
+const BUTTON_ENABLED_CLASS = 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-blue-600 hover:bg-blue-700 text-white';
+const BUTTON_DISABLED_CLASS = 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-gray-700 text-gray-500 cursor-not-allowed';
+const STATUS_CLASSES = { retrying: 'text-yellow-400', error: 'text-red-400', expired: 'text-gray-400' };
+
+// 送信ボタン・再試行ボタン・状態表示を、ブロックの状態に合わせて更新する。
+// 失敗したブロックは確定処理を通らないため、送信ボタンは textarea の中身の有無で決める。
+function updateBlockControls(session) {
+  const textarea = document.getElementById(`block-textarea-${session.id}`);
+  const sendBtn = document.getElementById(`block-send-${session.id}`);
+  if (sendBtn) {
+    const sendable = session.finalized || (session.failed && !!textarea?.value.trim());
+    sendBtn.disabled = !sendable;
+    sendBtn.className = sendable ? BUTTON_ENABLED_CLASS : BUTTON_DISABLED_CLASS;
+  }
+  const retryBtn = document.getElementById(`block-retry-${session.id}`);
+  if (retryBtn) {
+    retryBtn.disabled = session.retryExpired;
+    retryBtn.className = `${session.retryExpired ? BUTTON_DISABLED_CLASS : BUTTON_ENABLED_CLASS}${session.failed ? '' : ' hidden'}`;
+  }
+  const status = document.getElementById(`block-status-${session.id}`);
+  if (status) {
+    status.textContent = session.statusText;
+    status.className = `${session.statusText ? '' : 'hidden '}border border-t-0 border-gray-700 px-3 py-2 text-xs break-all ${STATUS_CLASSES[session.statusKind] ?? ''}`;
+  }
+}
+
+function setBlockStatus(session, kind, text) {
+  session.statusKind = kind;
+  session.statusText = text;
+  updateBlockControls(session);
+}
+
+function onBlockTextareaInput(sessionId) {
+  const session = sessionQueue.find(s => s.id === sessionId);
+  if (session) updateBlockControls(session);
+}
+
+const STT_ERROR_LABELS = { timeout: 'タイムアウト', network: '通信エラー', other: 'エラー' };
+function sttErrorReason(errorKind, statusCode) {
+  if (errorKind === 'http') return `HTTP ${statusCode ?? '?'}`;
+  return STT_ERROR_LABELS[errorKind] ?? 'エラー';
 }
 
 // 既存ブロックの textarea/interim の内容は書き換えない (校正待ち中に
@@ -354,7 +412,7 @@ function renderBlocks() {
     }
     const expectedNext = previousEl ? previousEl.nextSibling : container.firstChild;
     if (expectedNext !== el) container.insertBefore(el, expectedNext);
-    updateBlockSendButton(session);
+    updateBlockControls(session);
     previousEl = el;
   }
 
@@ -393,10 +451,18 @@ function updateBlockInterim(sessionId, text) {
 
 async function tryAdvanceQueue() {
   if (finalizing) return;
-  const front = sessionQueue.find(s => !s.finalized);
+  const front = sessionQueue.find(s => !s.finalized && !s.failed);
   if (!front || !front.ended) return;
 
   finalizing = true;
+  const frontTextarea = document.getElementById(`block-textarea-${front.id}`);
+  if (!(frontTextarea ? frontTextarea.value : front.text).trim()) {
+    await finalizeEmptySession(front);
+    finalizing = false;
+    tryAdvanceQueue();
+    return;
+  }
+
   if (isProofreadEnabled() && front.text.trim()) {
     updateBlockInterim(front.id, '校正中...');
     try {
@@ -432,6 +498,44 @@ async function tryAdvanceQueue() {
   syncBlocks();
   finalizing = false;
   tryAdvanceQueue(); // 次のセッションが既にended済みなら連続処理
+}
+
+// 全区間が成功したのに文字が無いブロック。サーバーはコピーも履歴保存もしないが、
+// 確定待ちの情報を残さないよう finalize-session は呼ぶ。校正と Herdr 送信は飛ばす。
+async function finalizeEmptySession(session) {
+  try {
+    await fetch('/api/finalize-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: session.id, text: '' }),
+    });
+  } catch {
+    // 消すブロックなので、確定に失敗しても画面上の扱いは変えない
+  }
+  sessionQueue = sessionQueue.filter(s => s !== session);
+  renderBlocks();
+  if (notifyEmptyResult) showToast('認識結果がありませんでした');
+}
+
+// 状態の切り替え (再試行中・確定・再び失敗) は SSE で受け取る。
+async function retryBlock(sessionId) {
+  const session = sessionQueue.find(s => s.id === sessionId);
+  if (!session) return;
+  const btn = document.getElementById(`block-retry-${sessionId}`);
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/retry`, { method: 'POST' });
+    const data = await res.json();
+    if (!data.accepted) markRetryExpired(session);
+  } catch {
+    if (btn) btn.disabled = false;
+    showToast('再試行の要求に失敗しました', true);
+  }
+}
+
+function markRetryExpired(session) {
+  session.retryExpired = true;
+  setBlockStatus(session, 'expired', '音声の保持期限が切れました');
 }
 
 // --- Herdr送信 ---
@@ -478,8 +582,11 @@ async function sendToHerdrOrFallback(paneId, text) {
   }
 }
 
+// 手動再試行で成功したブロックは、録音停止からの時間が経っていて送り先の状況が
+// 変わっている可能性があるため自動送信しない (確定処理のクリップボードコピーのみ)。
 async function maybeAutoSendToHerdr(session) {
   if (!session.herdrRequested || !session.herdrSendConfirmed || !session.finalized) return;
+  if (session.retriedManually) return;
   if (session.herdrAutoSendAttempted) return;
   session.herdrAutoSendAttempted = true;
   if (!session.proofreadSucceeded) {
@@ -489,10 +596,15 @@ async function maybeAutoSendToHerdr(session) {
   await sendToHerdrOrFallback(session.targetPaneId, session.text);
 }
 
+// textarea の今の中身を送る (失敗したブロックは確定処理を通らず session.text が
+// 確定値にならないため)。校正は通さない。
 async function manualSendBlock(sessionId) {
   const session = sessionQueue.find(s => s.id === sessionId);
   if (!session) return;
-  await sendToHerdrOrFallback(session.selectedPaneId ?? session.targetPaneId, session.text);
+  const textarea = document.getElementById(`block-textarea-${sessionId}`);
+  const text = textarea ? textarea.value : session.text;
+  if (!text.trim()) return;
+  await sendToHerdrOrFallback(session.selectedPaneId ?? session.targetPaneId, text);
 }
 
 async function initMaxBlocks() {
@@ -523,9 +635,40 @@ function connectSSE() {
     updateBlockInterim(data.session_id, '');
   });
 
+  // 手動再試行の開始時にも届く (他のウィンドウから再試行された場合もこれで追従する)。
+  // 再試行中のブロックを確定処理が拾わないよう ended を戻す。
   evtSource.addEventListener('processing', (e) => {
     const data = JSON.parse(e.data);
+    const session = sessionQueue.find(s => s.id === data.session_id);
+    if (session) {
+      session.ended = false;
+      session.failed = false;
+      setBlockStatus(session, null, '');
+    }
     updateBlockInterim(data.session_id, data.message || '文字起こし中...');
+  });
+
+  evtSource.addEventListener('segment_retrying', (e) => {
+    const data = JSON.parse(e.data);
+    const session = sessionQueue.find(s => s.id === data.session_id);
+    if (!session) return;
+    setBlockStatus(session, 'retrying',
+      `⟳ 再試行中 (${data.attempt}/${data.max_retries}) — ${sttErrorReason(data.error_kind, data.status_code)}`);
+  });
+
+  evtSource.addEventListener('transcription_stalled', (e) => {
+    const data = JSON.parse(e.data);
+    const message = `⚠ 文字起こしに失敗しました(${sttErrorReason(data.error_kind, data.status_code)}: ${data.message})`;
+    const session = sessionQueue.find(s => s.id === data.session_id);
+    if (session) setBlockStatus(session, 'error', message);
+    showToast(message, true);
+  });
+
+  // 保持件数から外れて押し出されたブロックには何もしない (作り直さない)。
+  evtSource.addEventListener('retry_expired', (e) => {
+    const data = JSON.parse(e.data);
+    const session = sessionQueue.find(s => s.id === data.session_id);
+    if (session) markRetryExpired(session);
   });
 
   evtSource.addEventListener('processing_done', (e) => {
@@ -556,7 +699,16 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     const session = getOrCreateSession(data.session_id);
     session.ended = true;
-    tryAdvanceQueue();
+    if (data.stalled) {
+      session.failed = true;
+      updateBlockControls(session);
+      syncBlocks(); // 失敗したブロックは押し出せるようになる
+    } else {
+      session.failed = false;
+      session.retriedManually = !!data.retried_manually;
+      if (session.statusKind === 'retrying') setBlockStatus(session, null, '');
+    }
+    tryAdvanceQueue(); // 失敗したブロックは飛ばすので、後ろのブロックが確定できる
   });
 
   evtSource.addEventListener('error', (e) => {
@@ -662,6 +814,49 @@ const STT_FIELD_LABELS = {
 };
 let sttSchemas = null;
 
+// 自動リトライの方針 (エンジン共通、stt.retry)。項目は SttRetryPolicy と一致させる。
+// `key:` ではなく `name:` にしているのは、SETTINGS_FIELDS (DynamicSettings 直下の
+// 項目) との突き合わせテストに数えられないようにするため。
+const STT_RETRY_FIELDS = [
+  { name: 'max_retries', label: '自動リトライ回数', unit: '回', step: '1', min: 0 },
+  { name: 'segment_deadline_sec', label: '1区間の文字起こし上限時間(リトライ込み)', unit: '秒', step: 'any',
+    note: '各送信はタイムアウトとこの上限の短い方で打ち切ります' },
+];
+
+function sttRetryFieldsHtml(fieldInputClass) {
+  return STT_RETRY_FIELDS.map(f => `
+    <div class="bg-gray-800 rounded p-3">
+      <div class="flex items-center justify-between">
+        <label for="setting-stt-retry-${f.name}" class="text-sm">${escapeHtml(f.label)}</label>
+        <div class="flex items-center gap-2">
+          <input id="setting-stt-retry-${f.name}" type="number" step="${f.step}"${f.min !== undefined ? ` min="${f.min}"` : ''}
+            value="${escapeAttr(loadedSettings.stt.retry[f.name])}" class="${fieldInputClass}">
+          <span class="text-xs text-gray-400 w-10">${escapeHtml(f.unit)}</span>
+        </div>
+      </div>
+      ${f.note ? `<p class="text-xs text-gray-400 mt-1">${escapeHtml(f.note)}</p>` : ''}
+      ${f.name === 'segment_deadline_sec' ? '<p id="stt-retry-deadline-warning" class="hidden text-xs text-yellow-400 mt-1"></p>' : ''}
+    </div>`).join('');
+}
+
+// 上限時間が選択中エンジンの認識タイムアウトより短いときだけ警告する。
+// 各送信が上限で打ち切られるだけで動作はするため、保存は止めない。
+function updateDeadlineWarning() {
+  const warning = document.getElementById('stt-retry-deadline-warning');
+  const deadlineEl = document.getElementById('setting-stt-retry-segment_deadline_sec');
+  const engineEl = document.getElementById('setting-stt-engine');
+  if (!warning || !deadlineEl || !engineEl) return;
+  const timeoutEl = document.getElementById(`setting-stt-${engineEl.value}-timeout_sec`);
+  const deadline = Number(deadlineEl.value);
+  const timeout = timeoutEl ? Number(timeoutEl.value) : NaN;
+  const show = deadlineEl.value !== '' && Number.isFinite(timeout) && deadline < timeout;
+  warning.textContent = show
+    ? `認識タイムアウト (${timeout}秒) より短いため、各送信はこの上限 (${deadline}秒) で打ち切られます`
+    : '';
+  warning.classList.toggle('hidden', !show);
+}
+document.getElementById('settings-form').addEventListener('input', updateDeadlineWarning);
+
 // JSON Schema のプロパティ定義から入力種別を決める。
 // enum/const → select、number/integer → number (gt/ge/le は min/max)、他は text。
 function sttFieldSpec(name, prop) {
@@ -723,6 +918,7 @@ function onSttEngineChange() {
   commitSttFields();
   renderSttFields();
   renderedSttEngine = document.getElementById('setting-stt-engine').value;
+  updateDeadlineWarning();
 }
 
 // GET のレスポンス全体。PUT は全項目差し替えなので、フォームに出していない
@@ -762,6 +958,13 @@ async function loadSettings() {
         <input id="setting-sound-enabled" type="checkbox"${loadedSettings.sound_enabled ? ' checked' : ''} class="w-4 h-4">
         <span class="w-10"></span>
       </div>
+    </div>
+    <div class="flex items-center justify-between bg-gray-800 rounded p-3">
+      <label for="setting-notify-empty-result" class="text-sm">認識結果が空のとき通知する</label>
+      <div class="flex items-center gap-2">
+        <input id="setting-notify-empty-result" type="checkbox"${loadedSettings.notify_empty_result ? ' checked' : ''} class="w-4 h-4">
+        <span class="w-10"></span>
+      </div>
     </div>`;
   const sttSection = `
     <div class="flex items-center justify-between bg-gray-800 rounded p-3">
@@ -773,7 +976,8 @@ async function loadSettings() {
         <span class="w-10"></span>
       </div>
     </div>
-    <div id="stt-engine-fields" class="space-y-2"></div>`;
+    <div id="stt-engine-fields" class="space-y-2"></div>
+    ${sttRetryFieldsHtml(fieldInputClass)}`;
   container.innerHTML = SETTINGS_FIELDS.map(f => `
     <div class="flex items-center justify-between bg-gray-800 rounded p-3">
       <label for="setting-${f.key}" class="text-sm">${escapeHtml(f.label)}</label>
@@ -792,6 +996,7 @@ async function loadSettings() {
   renderedSttEngine = null;
   renderSttFields();
   renderedSttEngine = document.getElementById('setting-stt-engine').value;
+  updateDeadlineWarning();
 }
 
 function collectSettings() {
@@ -799,6 +1004,11 @@ function collectSettings() {
   const body = { ...loadedSettings, stt: { ...loadedSettings.stt } };
   body.stt.engine = document.getElementById('setting-stt-engine').value;
   body.sound_enabled = document.getElementById('setting-sound-enabled').checked;
+  body.notify_empty_result = document.getElementById('setting-notify-empty-result').checked;
+  body.stt.retry = { ...loadedSettings.stt.retry };
+  for (const f of STT_RETRY_FIELDS) {
+    body.stt.retry[f.name] = Number(document.getElementById(`setting-stt-retry-${f.name}`).value);
+  }
   for (const field of SETTINGS_FIELDS) {
     const value = document.getElementById(`setting-${field.key}`).value;
     body[field.key] = field.step ? Number(value) : value;
@@ -830,7 +1040,7 @@ async function saveSettings() {
     const data = await res.json();
     if (res.ok) {
       loadedSettings = data;
-      refreshSoundSettings(data);
+      refreshRuntimeSettings(data);
       if (typeof data.herdr_slot_count === 'number' && data.herdr_slot_count > 0) {
         maxBlocks = data.herdr_slot_count;
         syncBlocks();
@@ -937,7 +1147,7 @@ function updateProofreadUI(enabled) {
 
 // 初期化
 updateProofreadUI(isProofreadEnabled());
-fetch('/api/settings').then(r => r.json()).then(refreshSoundSettings).catch(() => {});
+fetch('/api/settings').then(r => r.json()).then(refreshRuntimeSettings).catch(() => {});
 unlockAudio();
 initMaxBlocks();
 connectSSE();
