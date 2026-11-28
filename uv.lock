@@ -636,7 +636,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.42.96" },
     { name = "dependency-injector", specifier = ">=4.49.1" },
     { name = "fastapi", specifier = ">=0.135.1" },
-    { name = "fraetor-dictation", git = "https://github.com/sniper-fly/fraetor-dictation.git?rev=v0.5.0" },
+    { name = "fraetor-dictation", git = "https://github.com/sniper-fly/fraetor-dictation.git?rev=v0.5.1" },
     { name = "google-genai", specifier = ">=1.71.0" },
     { name = "json5", specifier = ">=0.15.0" },
     { name = "numpy", specifier = ">=2.4.3" },
@@ -666,8 +666,8 @@ dev = [
 
 [[package]]
 name = "fraetor-dictation"
-version = "0.4.0"
-source = { git = "https://github.com/sniper-fly/fraetor-dictation.git?rev=v0.5.0#b92be374f9add003e4f4c9e5e29d500bace60bac" }
+version = "0.5.1"
+source = { git = "https://github.com/sniper-fly/fraetor-dictation.git?rev=v0.5.1#4b4e47b56f3137fb3b94df70da03c95d2ffd245a" }
 dependencies = [
     { name = "azure-ai-transcription" },
     { name = "google-genai" },
