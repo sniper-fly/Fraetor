@@ -52,7 +52,7 @@ def _build_lifespan(
         app.state.app_state = container.app_state()
         app.state.templates_dir = container.templates_dir()
         app.state.recording_session_service = container.recording_session_service()
-        app.state.transcription_queue = container.transcription_queue()
+        app.state.transcription_job_runner = container.transcription_job_runner()
         app.state.shutdowner = container.shutdowner()
         app.state.history_repository = container.history_repository()
         app.state.finalize_session_use_case = container.finalize_session_use_case()
@@ -63,13 +63,12 @@ def _build_lifespan(
         app.state.summarize_latency_use_case = container.summarize_latency_use_case()
         app.state.pending_session_store = container.pending_session_store()
 
-        app.state.transcription_queue.start()
         logger.info("Fraetor starting")
         yield
         app_state = app.state.app_state
         if app_state.recording:
             await app.state.recording_session_service.stop_session()
-        await app.state.transcription_queue.shutdown(
+        await app.state.transcription_job_runner.shutdown(
             timeout=settings_repository.get().stt.timeout_sec + 5
         )
         logger.info("Fraetor shutting down")

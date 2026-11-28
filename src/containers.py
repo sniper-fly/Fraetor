@@ -14,26 +14,11 @@ from dictation import (
     SSEBroadcaster,
     SttCredentials,
     SttEventRelay,
-    TranscriptionQueue,
+    TranscriptionJobRunner,
     create_audio_capture,
     create_vad,
 )
 
-from src.intent_translation.application.dictation_hook_adapter import (
-    IntentTranslationDictationAdapter,
-)
-from src.intent_translation.application.intent_translation_use_case import (
-    IntentTranslationUseCase,
-)
-from src.intent_translation.application.segment_screenshot_pairer import (
-    SegmentScreenshotPairer,
-)
-from src.intent_translation.infrastructure.azure_openai_intent_translator import (
-    AzureOpenAIIntentTranslator,
-)
-from src.intent_translation.infrastructure.screenshot.mss_screenshot_capturer import (
-    MssScreenshotCapturer,
-)
 from src.proofreading.application.proofread_text_use_case import ProofreadTextUseCase
 from src.proofreading.infrastructure.vertex_gemini_proofreader import (
     VertexGeminiProofreader,
@@ -128,6 +113,17 @@ def _dynamic_float_fn(
     return lambda: getattr(settings_repository.get(), attr)
 
 
+def _herdr_slot_count_fn(
+    settings_repository: SettingsRepositoryPort,
+) -> Callable[[], int]:
+    """失敗したカードの音声を保持する件数として、Herdr のスロット数を都度読む。
+
+    画面に並ぶ直近のカード (= Herdr のスロット数) のうち、失敗したものだけを
+    手動再試行できるようにする。
+    """
+    return lambda: settings_repository.get().herdr_slot_count
+
+
 def _stt_credentials(secrets: Secrets) -> SttCredentials:
     return SttCredentials(
         mai_endpoint=secrets.mai_endpoint,
@@ -166,6 +162,7 @@ def _stt_engine_factory(
             credentials=credentials,
             sample_rate=sample_rate,
             settings_fn=lambda: getattr(settings_repository.get().stt, engine),
+            retry_policy_fn=lambda: settings_repository.get().stt.retry,
             latency_hook=latency_hook,
         )
 
@@ -188,31 +185,6 @@ def _create_proofreader(
         location=vertex_location,
         model=gemini_model,
         prompt=proofread_prompt,
-    )
-
-
-def _create_intent_translator(
-    *,
-    mai_api_key: str,
-    mai_endpoint: str,
-    deployment: str,
-    api_version: str,
-    prompt: str,
-) -> AzureOpenAIIntentTranslator | None:
-    """MAI用シークレットを流用してAzure OpenAI互換クライアントを生成する。
-
-    同一Azureリソースを STT (MaiTranscribeClient) とチャット補完 (意図翻訳)
-    の両方で使うため、専用のシークレットは追加せず mai_api_key/mai_endpoint
-    をそのまま使う。
-    """
-    if not mai_api_key or not mai_endpoint:
-        return None
-    return AzureOpenAIIntentTranslator(
-        endpoint=mai_endpoint,
-        api_key=mai_api_key,
-        deployment=deployment,
-        api_version=api_version,
-        prompt=prompt,
     )
 
 
@@ -284,35 +256,6 @@ class Container(containers.DeclarativeContainer):
         ),
     ).provider
 
-    screenshot_capture = providers.Singleton(MssScreenshotCapturer)
-
-    segment_screenshot_pairer = providers.Singleton(
-        SegmentScreenshotPairer,
-        screenshot_capture=screenshot_capture,
-        settings_repository=settings_repository,
-    )
-
-    intent_translator = providers.Singleton(
-        _create_intent_translator,
-        mai_api_key=secrets.provided.mai_api_key,
-        mai_endpoint=secrets.provided.mai_endpoint,
-        deployment=settings.provided.intent_translation_model_name,
-        api_version=settings.provided.azure_openai_api_version,
-        prompt=settings.provided.intent_translation_prompt,
-    )
-
-    intent_translation_use_case = providers.Singleton(
-        IntentTranslationUseCase,
-        translator=intent_translator,
-        settings_repository=settings_repository,
-    )
-
-    intent_translation_dictation_adapter = providers.Singleton(
-        IntentTranslationDictationAdapter,
-        pairer=segment_screenshot_pairer,
-        use_case=intent_translation_use_case,
-    )
-
     audio_pipeline_coordinator = providers.Singleton(
         AudioPipelineCoordinator,
         audio_capture=audio_capture,
@@ -321,13 +264,11 @@ class Container(containers.DeclarativeContainer):
         segment_silence_sec_fn=providers.Callable(
             _segment_silence_sec_fn, settings_repository=settings_repository
         ),
-        segment_lifecycle_hook=intent_translation_dictation_adapter,
     )
 
     segment_accumulator = providers.Singleton(
         SegmentAccumulator,
         broadcaster=broadcaster,
-        text_transform=intent_translation_dictation_adapter,
     )
 
     stt_event_relay = providers.Singleton(
@@ -340,11 +281,14 @@ class Container(containers.DeclarativeContainer):
         DictationSessionFinalizationAdapter, pending_store=pending_session_store
     )
 
-    transcription_queue = providers.Singleton(
-        TranscriptionQueue,
+    transcription_job_runner = providers.Singleton(
+        TranscriptionJobRunner,
         app_state=app_state,
         accumulator=segment_accumulator,
         finalization_hook=dictation_finalization_adapter,
+        retained_sessions_fn=providers.Callable(
+            _herdr_slot_count_fn, settings_repository
+        ),
     )
 
     recording_session_service = providers.Singleton(
@@ -352,7 +296,7 @@ class Container(containers.DeclarativeContainer):
         app_state=app_state,
         audio_pipeline=audio_pipeline_coordinator,
         event_relay=stt_event_relay,
-        transcription_queue=transcription_queue,
+        transcription_runner=transcription_job_runner,
         max_session_duration_sec_fn=providers.Callable(
             _dynamic_float_fn, settings_repository, "max_session_duration_sec"
         ),

@@ -53,7 +53,13 @@ class JsonlHistoryRepository(HistoryRepositoryPort):
         sessions: list[dict[str, object]] = [
             json.loads(line) for line in text.splitlines() if line.strip()
         ]
+        # 保存は確定順 (手動再試行で後から成功したカードは末尾に追記される) なので、
+        # 録音の時系列どおりに出すため started_at の新しい順に並べ直す。
+        # started_at は常に同じ形式 (UTC の isoformat) で保存しているため
+        # 文字列で比べる。
+        # 同時刻のものは後に保存したものを先に出す (安定ソートの前に逆順にしておく)。
         sessions.reverse()
+        sessions.sort(key=lambda session: str(session["started_at"]), reverse=True)
         return sessions
 
     def delete(self, session_id: str) -> bool:

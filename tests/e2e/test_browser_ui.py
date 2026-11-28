@@ -11,14 +11,41 @@ import time
 from typing import TYPE_CHECKING
 
 import httpx
+import pyperclip
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from playwright.sync_api import Page
+    from playwright.sync_api import Page, Route
 
 _UI_WAIT_MS = 30_000  # Playwright の待機はミリ秒単位
 _SESSION_END_WAIT_SEC = 30.0
+
+_RECORD_CLIPBOARD_SCRIPT = (
+    "window.__clipboardWrites = [];"
+    " navigator.clipboard.writeText ="
+    " (t) => { window.__clipboardWrites.push(t); return Promise.resolve(); };"
+)
+
+# 実 MAI の応答より必ず短いタイムアウトと、待ち時間 2 秒の再送 1 回で、
+# 録音した区間を確実に「止まった」状態にする。
+_STALLING_STT_SETTINGS = {
+    "stt": {"mai": {"timeout_sec": 0.01}, "retry": {"max_retries": 1}}
+}
+
+# 止めたタイムアウトを既定 (60 秒) へ戻してから再試行する。
+_RESTORE_STT_TIMEOUT_SCRIPT = """
+async () => {
+  const settings = await (await fetch('/api/settings')).json();
+  settings.stt.mai.timeout_sec = 60;
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  return res.status;
+}
+"""
 
 
 # 実 Chromium の自動再生ポリシーは起動フラグや利用履歴で変わるため、
@@ -258,6 +285,143 @@ class TestBrowserUi:
         assert text_after_b.count(text_after_a.strip()[:5]) <= 1, (
             "Bのブロックに前セッションの内容が継ぎ足されている"
         )
+
+
+class TestSttFailureUi:
+    def test_stalled_card_can_be_retried_without_herdr_auto_send(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """異常系→回復: 止まったカードに失敗表示・エラートースト・[再試行]が出て、
+        タイムアウトを戻して再試行すると文字起こしされ確定する。
+
+        Herdr 送信付きで録音・停止したカードでも、手動再試行で成功した後は
+        Herdr へ自動送信しない。送信 API は横取りして記録だけにする
+        (Herdr が動いている環境で実際のペインへ文字を送らないため)。
+        Herdr 未検出のときの自動送信はクリップボードへのコピーになるため、
+        ブラウザからのクリップボード書き込みも無いことを確認する。
+        """
+        herdr_sends: list[str] = []
+
+        def record_herdr_send(route: Route) -> None:
+            herdr_sends.append(route.request.post_data or "")
+            route.fulfill(json={"success": True})
+
+        page.add_init_script(_RECORD_CLIPBOARD_SCRIPT)
+        page.route("**/api/send-to-herdr", record_herdr_send)
+        base_url = fraetor_server_with_audio(
+            "05_toggle_recording.wav", settings_overrides=_STALLING_STT_SETTINGS
+        )
+        page.goto(base_url)
+
+        session_id = _record_with_herdr_request(page)
+        session = f"sessionQueue.find(s => s.id === '{session_id}')"
+        page.wait_for_function(f"{session}?.failed === true", timeout=_UI_WAIT_MS)
+
+        status = page.locator(f"#block-status-{session_id}")
+        assert "文字起こしに失敗しました" in status.inner_text()
+        assert "タイムアウト" in status.inner_text()
+        assert "timeout after" in status.inner_text()
+        toast = page.locator("#copy-toast")
+        assert toast.inner_text() == status.inner_text()
+        assert "text-red-300" in (toast.get_attribute("class") or "")
+        assert page.evaluate(f"{session}.herdrSendConfirmed") is True
+
+        # 失敗したカードの送信ボタンは、textarea に中身があるときだけ有効
+        textarea = page.locator(f"#block-textarea-{session_id}")
+        send_button = page.locator(f"#block-send-{session_id}")
+        assert textarea.input_value() == ""
+        assert send_button.is_disabled()
+        textarea.fill("手で書いた文")
+        assert send_button.is_enabled()
+        textarea.fill("")
+        assert send_button.is_disabled()
+
+        assert page.evaluate(_RESTORE_STT_TIMEOUT_SCRIPT) == 200
+        retry_button = page.locator(f"#block-retry-{session_id}")
+        assert retry_button.is_visible()
+        retry_button.click()
+
+        page.wait_for_function(
+            f"{session}?.finalized === true && !finalizing", timeout=_UI_WAIT_MS
+        )
+        assert "トグル" in textarea.input_value()
+        assert retry_button.is_hidden()
+        assert page.evaluate(f"{session}.retriedManually") is True
+        assert herdr_sends == []
+        assert page.evaluate("window.__clipboardWrites") == []
+
+
+class TestEmptyResultUi:
+    def test_empty_result_card_is_removed_with_toast(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """正常系: 無音だけのカードは消え、トーストが出て、履歴にも
+        クリップボードにも何も残らない。"""
+        sentinel = "空結果のテスト前から入っていた文字"
+        pyperclip.copy(sentinel)  # type: ignore[no-untyped-call]
+        base_url = fraetor_server_with_audio("03_silence_only.wav")
+        page.goto(base_url)
+
+        _record_silence_until_card_removed(page)
+
+        page.wait_for_function(
+            "document.getElementById('copy-toast').textContent"
+            " === '認識結果がありませんでした'",
+            timeout=_UI_WAIT_MS,
+        )
+        assert httpx.get(f"{base_url}/api/history").json() == []
+        assert pyperclip.paste() == sentinel  # type: ignore[no-untyped-call]
+
+    def test_empty_result_toast_can_be_turned_off(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """正常系: `notify_empty_result=false` では、カードは消えるがトーストは出ない。
+
+        設定は起動前の設定ファイルで渡す (画面は起動時に読む)。
+        """
+        base_url = fraetor_server_with_audio(
+            "03_silence_only.wav", settings_overrides={"notify_empty_result": False}
+        )
+        page.goto(base_url)
+
+        _record_silence_until_card_removed(page)
+
+        toast = page.locator("#copy-toast")
+        assert toast.inner_text() == ""
+        assert "opacity-0" in (toast.get_attribute("class") or "")
+
+
+def _record_with_herdr_request(page: Page) -> str:
+    """Herdr 送信付きで録音を始め、少し話させてから同じ操作で停止する。"""
+    page.evaluate("fetch('/api/toggle-recording-and-send-to-herdr', {method: 'POST'})")
+    page.wait_for_function(
+        "document.getElementById('rec-label').textContent === '録音中'",
+        timeout=_UI_WAIT_MS,
+    )
+    session_id: str = page.evaluate("sessionQueue[sessionQueue.length - 1].id")
+    page.wait_for_timeout(3000)
+    page.evaluate("fetch('/api/toggle-recording-and-send-to-herdr', {method: 'POST'})")
+    page.wait_for_function(
+        "document.getElementById('rec-label').textContent === '停止中'",
+        timeout=_UI_WAIT_MS,
+    )
+    return session_id
+
+
+def _record_silence_until_card_removed(page: Page) -> None:
+    page.evaluate("fetch('/api/toggle-recording', {method: 'POST'})")
+    page.wait_for_function(
+        "document.getElementById('rec-label').textContent === '録音中'",
+        timeout=_UI_WAIT_MS,
+    )
+    session_id = page.evaluate("sessionQueue[sessionQueue.length - 1].id")
+    page.wait_for_timeout(2000)
+    page.evaluate("fetch('/api/toggle-recording', {method: 'POST'})")
+
+    page.wait_for_function(
+        f"!sessionQueue.some(s => s.id === '{session_id}')", timeout=_UI_WAIT_MS
+    )
+    assert page.locator(f"#block-{session_id}").count() == 0
 
 
 def _run_one_session_and_finalize(base_url: str) -> None:

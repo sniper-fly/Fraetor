@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from dictation import SttRetryPolicy
+
 from src.shared.config.dynamic_settings import DynamicSettings
 
 if TYPE_CHECKING:
@@ -23,11 +25,10 @@ class TestIndex:
         assert "tailwindcss" in html
 
 
-# 撮影の有無をサーバー側で判断する必要があるため、汎用フォームではなく
-# 専用トグルボタンで操作する設計 (docs/current/spec.md 参照)。
-# `sound_enabled` はチェックボックス、`stt` はエンジンごとのスキーマから
-# 組み立てる専用セクションで、いずれも `SETTINGS_FIELDS` の汎用入力欄ではない。
-_FORM_EXCLUDED_FIELDS = {"intent_translation_enabled", "sound_enabled", "stt"}
+# チェックボックスとして個別に置く項目 (`SETTINGS_FIELDS` の汎用入力欄ではない)。
+_CHECKBOX_FIELDS = {"sound_enabled", "notify_empty_result"}
+# `stt` はエンジンごとのスキーマと `STT_RETRY_FIELDS` から組み立てる専用セクション。
+_FORM_EXCLUDED_FIELDS = _CHECKBOX_FIELDS | {"stt"}
 
 
 class TestSettingsTabMarkup:
@@ -48,6 +49,26 @@ class TestSettingsTabMarkup:
         expected = set(DynamicSettings.model_fields) - _FORM_EXCLUDED_FIELDS
 
         assert js_keys == expected
+
+    def test_checkbox_fields_have_checkbox(self, client: TestClient) -> None:
+        """汎用入力欄から外した項目にも、個別のチェックボックスがある。"""
+        html = client.get("/").text
+
+        for field in _CHECKBOX_FIELDS:
+            element_id = "setting-" + field.replace("_", "-")
+            assert f'id="{element_id}" type="checkbox"' in html
+
+    def test_stt_retry_fields_cover_retry_policy(self, client: TestClient) -> None:
+        """`STT_RETRY_FIELDS` がライブラリの `SttRetryPolicy` の項目と一致する。
+
+        ライブラリ側で項目が増えたときに、設定画面に入力欄が無いことに気付ける。
+        """
+        html = client.get("/").text
+        literal = re.search(r"const STT_RETRY_FIELDS = \[(.+?)\];", html, re.DOTALL)
+        assert literal is not None
+        js_names = set(re.findall(r"name: '(\w+)'", literal.group(1)))
+
+        assert js_names == set(SttRetryPolicy.model_fields)
 
     def test_every_tab_has_matching_button_and_panel(self, client: TestClient) -> None:
         """`TABS` の各キーに対応する `tab-*`/`panel-*` 要素が存在する。

@@ -35,6 +35,16 @@ class TestExecute:
             session, text_override="edited text"
         )
 
+    async def test_skips_copy_and_save_when_text_is_blank(self) -> None:
+        mock_clipboard = AsyncMock()
+        mock_history_repository = MagicMock()
+        use_case = FinalizeSessionUseCase(mock_clipboard, mock_history_repository)
+
+        await use_case.execute(_make_session(), text=" \n\u3000")
+
+        mock_clipboard.copy.assert_not_called()
+        mock_history_repository.save.assert_not_called()
+
     async def test_continues_saving_when_clipboard_fails(self) -> None:
         mock_clipboard = AsyncMock()
         mock_clipboard.copy.side_effect = RuntimeError("clipboard error")

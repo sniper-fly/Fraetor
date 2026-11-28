@@ -142,6 +142,19 @@ class TestListAll:
         assert sessions[0]["id"] == "new"
         assert sessions[1]["id"] == "old"
 
+    def test_orders_by_started_at_not_by_save_order(self, tmp_path: Path) -> None:
+        """手動再試行で後から確定したカードも、録音した時刻の位置に出る。"""
+        (tmp_path / "history.jsonl").write_text(
+            '{"id":"second","started_at":"2026-04-04T15:00:00+00:00","text":"2"}\n'
+            '{"id":"third","started_at":"2026-04-04T16:00:00+00:00","text":"3"}\n'
+            '{"id":"first","started_at":"2026-04-04T14:00:00+00:00","text":"1"}\n'
+        )
+        repo = JsonlHistoryRepository(tmp_path)
+
+        sessions = repo.list_all()
+
+        assert [s["id"] for s in sessions] == ["third", "second", "first"]
+
 
 class TestDelete:
     def _write_jsonl(self, path: Path, records: list[dict[str, object]]) -> None:

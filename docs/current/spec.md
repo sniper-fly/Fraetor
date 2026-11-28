@@ -1,414 +1,310 @@
-# 意図翻訳レイヤー(機能4)実装プラン
+# STT 失敗時の自動リトライ・手動再試行 実装プラン
 
 ## Context
 
-`docs/image_recognition_prompt.md` §5「機能4: 意図翻訳レイヤー」を実装する。録音中、無音区間で区切られた発話セグメントごとに画面スクリーンショットを1枚撮影し、発話終了で得られた認識結果テキストとペアにして、Vision対応LLM(Azure Foundry上の`gpt-5.6-luna`)に渡し、「これ/ここ/それ」等の指示語を画面内容で具体化した、別のコーディングエージェント向け依頼文に変換する。目的はPRレビュー中などに「AIエージェントが見ている情報と人間が見ている情報を揃える」ことで、意図伝達の速度を上げること。
+バッチ STT (MAI / Gemini) の送信が一時的な通信エラー (例: `SSL: UNEXPECTED_EOF_WHILE_READING`)
+で失敗すると、現状は次のことが起きる。
 
-本実装に先立ち、以下を技術検証済み:
-- `gpt-5.6-luna`はAzure Foundry上のリソース(`<your-resource>.cognitiveservices.azure.com`)にデプロイ済みで、既存のMAI用シークレット(`mai_api_key`/`mai_endpoint`、SSM経由)がそのまま使える(新規SSMパラメータ不要)。Azure OpenAI互換の`/openai/deployments/{deployment}/chat/completions`エンドポイントで画像入力(`image_url`のdata URL形式)を受け付ける。
-- `max_tokens`は非対応で`max_completion_tokens`必須。reasoningトークンを消費するため、2000〜3000程度の余裕が必要(300では出力が空になった)。
-- `mss`ライブラリでmacOSの複数ディスプレイのスクリーンショット撮影が可能(既存の画面収録権限で動作確認済み)。
-- 実際のCursor画面+口語的な指示文("これどういう意味ですか？")を使い、以下の確定システムプロンプトで「選択中のコードを正しく特定し、UI状態を漏らさず、指示以上の補完をせず、フィラーのみの発話は原文を返す」という挙動を実機検証で確認済み(§2.11に転記)。
+- 例外はログに出るだけで、その区間のテキストは失われる。音声も送信前にバッファから外されており、再送できない
+  (`batch_wav_engine.py` の `_extract_pending_wav` が送信前に送信済み位置を進め、`stop()` は送信前にバッファを消す)
+- 失敗と「話していない(空結果)」が区別されず、空文字がクリップボードを上書きし、履歴に保存される
+- azure-core の既定リトライは POST の接続エラーを再送しない(`_retry.py` の allowlist に POST が無い)。
+  google-genai は `retry_options` 未指定だと一切リトライしない
+- 録音中の途中送信 (flush) の HTTP 応答待ち中に停止を押すと、`AudioPipelineCoordinator.stop` が
+  `_flush_lock` で応答を待つため、停止・次の録音開始がその間ブロックされる
 
-ユーザーとの確認により以下3点を確定済み:
-1. **実行タイミング**: 発話区切り(無音区間)ごとに即時実行(送信操作時にまとめて処理する元ドキュメント§5.3の方式は採らない)。
-2. **スクリーンショット保存方針**: 変換に使ったら即時破棄。ディスクにも履歴にも一切保存しない。
-3. **プラットフォーム対応方針(要件)**: スクリーンショット撮影機能はmacOSに最適化した実装にしない。既存の`pyperclip`(クリップボードコピー)と同様に、`sys.platform`による分岐を書かずに単一実装でマルチプラットフォーム対応する設計を要件とする。ただし本実装フェーズでの動作検証はmacOS環境のみで行い、Linux環境での実機検証は対象外とする(コード上はLinuxでも動く設計にするが、実際にLinux上で動くことの確認はしない)。
+これを、区間を直列に送る送信係 (カードごと) と自動リトライ・手動再試行で解消する。
 
-## アーキテクチャ
+対話で確定した要点 (変更しないこと):
 
-既存の`proofreading`モジュールと同じ4層構成で新規モジュール`src/intent_translation/`を追加する。校正機能はPresentation層(HTTPルート)からしか呼ばれず`dictation`の内部を知らないが、今回は「発話開始検知」「無音確定(flush)」という`dictation`内部のタイミングそのものが必要になる。素朴に`intent_translation`の具象クラスを`dictation`に直接importさせると、境界づけられたコンテキスト間の禁止された依存(`dictation → intent_translation`)が生まれるため、`dictation/domain/ports.py`に汎用フックポートを2つ追加し、`intent_translation`側のアダプタがそれを実装する形にする。依存の矢印は常に「`intent_translation` → `dictation.domain`(抽象)」のみで、`containers.py`(合成ルート)だけが両方を知る。
+| 論点 | 決定 |
+|---|---|
+| カード内の区間 | 厳密に直列。前の区間が成功するまで後ろの区間は送らない。テキストは成功順 = 区間順に末尾へ足すだけ |
+| カード間 | 独立・並列に処理する。1枚のリトライが他のカードの文字起こしを止めない |
+| 録音・停止 | 区間の切り出しは送信を待たない。停止は即座に返り、次の録音をすぐ開始できる |
+| 自動リトライの対象 | タイムアウト、通信エラー、HTTP 408/429/5xx、分類不能な例外。それ以外の HTTP 4xx (401 等) は即座に手動待ち |
+| リトライ回数 | 1区間あたり最大 `max_retries` 回 (既定 3、設定画面で変更可)。間隔は 2秒→4秒→8秒… (2×2^n) |
+| 区間の上限時間 | 「1区間の文字起こし上限時間(リトライ込み)」既定 300秒、設定画面で変更可。区間の初回送信開始から数える |
+| 1回の送信の待ち時間 | `min(エンジンのタイムアウト, 上限時間の残り)`。上限 ≥ タイムアウトの制約は課さない(設定画面に注記と警告表示のみ) |
+| 自動リトライの打ち切り | 回数を使い切った/次の待ち時間が上限の残りを超える/再送しても無駄なエラー。いずれもカードに[再試行]ボタン |
+| 手動再試行 | 止まった区間から順に送り直す(その区間の回数・上限はリセット)。同時押し・複数ウィンドウからの重複はサーバーで1回に絞る |
+| 失敗中の確定処理 | 成功するまでコピー・履歴保存・Herdr 送信をしない。後ろのカードの確定処理は止めない |
+| 失敗カードの送信ボタン | 有効。textarea の今の中身を送る(校正は通さない)。中身が空なら無効。送った後も[再試行]は残す(残りの区間を救うため) |
+| エラーの通知 | 止まったときは毎回トーストを出す。カード上の表示とトーストに例外メッセージ(先頭200文字)を添える |
+| 結果が空のカード | 全区間成功で文字が空なら、カードを消し、コピー・履歴・Herdr 送信をしない。トースト「認識結果がありませんでした」は設定「認識結果が空のとき通知する」(既定オン)で切り替える。止まったカードは空でも消さない |
+| 成功後 | 自動リトライで成功 → 通常どおり (Herdr 自動送信あり)。手動再試行で成功 → クリップボードのみ、Herdr は手動送信ボタン |
+| 音声の保持 | メモリのみ。直近 `herdr_slot_count` 枚のカードのうち失敗したものだけ。古くなったら捨てて再試行不可にする。失敗カードを画面に固定しない |
+| リロード時の復元 | 対象外 (docs/issues/0006) |
+| 履歴 | 成功時のみ保存。一覧は `started_at` の新しい順に並べる(後から成功したカードも時系列の位置に出る) |
+| タイムアウト後の裏スレッド | `to_thread` の通信は止められないので放置し、遅れた結果は捨てる(料金の二重発生は許容) |
 
-```
-src/dictation/domain/ports.py          … SegmentLifecycleHookPort, RecognizedTextTransformPort を追加
-src/dictation/domain/ports.py          … SttEnginePort.flush() の戻り値を str に変更 (下記「設計上の修正」参照)
-src/dictation/infrastructure/stt/mai_transcribe_client.py  … flush() が text を返すよう変更
-src/dictation/application/audio_pipeline_coordinator.py    … フック呼び出し追加
-src/dictation/application/segment_accumulator.py           … フック呼び出し追加
+進め方: fraetor-dictation を先に変更・テスト・タグ付け (`v0.5.0`、ポートの非互換変更を含むためマイナーを上げる)・push し、
+Fraetor 側で `uv add` してタグを進める。
 
-src/intent_translation/
-  domain/ports.py                      … ScreenshotCapturePort, IntentTranslatorPort
-  application/
-    segment_screenshot_pairer.py       … SegmentScreenshotPairer (状態機械、I/Oなし)
-    intent_translation_use_case.py     … IntentTranslationUseCase (ProofreadTextUseCaseと同構造)
-    dictation_hook_adapter.py          … IntentTranslationDictationAdapter (dictationの2ポートを実装)
-  infrastructure/
-    screenshot/mss_screenshot_capturer.py  … MssScreenshotCapturer
-    azure_openai_intent_translator.py      … AzureOpenAIIntentTranslator
+## 設計: fraetor-dictation (v0.5.0)
 
-src/containers.py                      … DI配線
-src/shared/config/dynamic_settings.py  … intent_translation_enabled, screenshot_monitor_index, intent_translation_timeout_sec
-src/shared/config/settings.py          … azure_openai_api_version, intent_translation_model_name, intent_translation_prompt
-src/templates/index.html               … トグルUI + JS
-pyproject.toml                         … uv add openai / uv add mss
-```
+### domain
 
-## 設計上の修正: セグメントとスクリーンショットの対応付け
-
-レビューで発見した不整合: `MaiTranscribeClient.flush()`は音声を送っても**認識結果が空文字列なら`recognized`イベントを一切発行しない**(`_transcribe()`内の`if text: self._queue.put_nowait(...)`)。もし「flushが呼ばれた」ことだけを根拠にスクリーンショットをFIFOキューに積むと、無音・雑音のみでVADが誤検知したセグメントで`recognized`イベントが発行されず、そのスクリーンショットが誰にも消費されずキューに残り、以降の全セグメントのスクリーンショット対応が1つずつずれる(以後のセッション全体で誤った画像とテキストがペアになる)。
-
-**修正**: `SttEnginePort.flush()`の戻り値を`None`から`str`(認識結果テキスト、空文字列可)に変更する。`MaiTranscribeClient.flush()`は既に内部で`text`を計算しているので`return text`を追加するだけで済む(`src/`内の`SttEnginePort`実装は`MaiTranscribeClient`のみ、確認済み。`tests/dictation/application/test_recording_session_service.py:383`のインラインfakeも同様に戻り値を追加する必要がある)。
-
-`AudioPipelineCoordinator._flush_segment`は`text = await stt_client.flush(...)`で戻り値を受け取り、`hook.on_flush(produced_text=bool(text))`として渡す。`SegmentScreenshotPairer`は`produced_text=True`のときだけ`_pending`を`_ready`キューに積み、`False`なら(recognizedイベントが来ないので)`_pending`を捨てる。これにより「`_ready`への追加」と「`recognized`イベントの発行」が常に1:1で対応する。
-
-もう一点の修正: `AudioPipelineCoordinator.stop()`は`stt_client.stop()`をここでは呼ばない(呼び出し元が`TranscriptionQueue`にジョブとして委譲する非同期処理、`stop()`のdocstring参照)。したがって`stop()`内でフックを呼んでも実際の最終送信タイミングと一致しない。**`stop()`にはフックを追加しない**。結果として、無音区切りを一度も経ずに録音を止めた場合の末尾の発話(`stt_client.stop()`が最終セグメントとして送る分)は意図翻訳の対象にならず、生の認識結果のままになる。これは既存の「LLM呼び出し失敗時は原文フォールバック」という設計哲学と一致するスコープ限定であり、対応不要とする。
-
-## 各ファイルの変更内容
-
-### `src/dictation/domain/ports.py`
+**`domain/stt_settings.py`** に追加:
 
 ```python
-class SegmentLifecycleHookPort(ABC):
-    """発話区切りの生成タイミングに対する外部フック(意図翻訳レイヤー用の拡張点)。"""
-
-    @abstractmethod
-    def on_speech_start(self) -> None:
-        """発話開始検知の瞬間(未flush区間で最初の1回のみ)に呼ばれる。"""
-
-    @abstractmethod
-    def on_flush(self, *, produced_text: bool) -> None:
-        """flush完了直後に呼ばれる。produced_textはrecognizedイベントが
-        発行される見込みか(認識結果が空でなかったか)を示す。"""
-
-    @abstractmethod
-    def reset(self) -> None:
-        """セッション開始時に呼ばれる。前セッションの状態を残さない。"""
-
-
-class RecognizedTextTransformPort(ABC):
-    """recognizedイベントのテキストに対する変換フック。"""
-
-    @abstractmethod
-    async def transform(self, session_id: str, text: str) -> str:
-        """テキストを必要に応じて変換して返す。変換不要/失敗時は元のテキストを返す。"""
+class SttRetryPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    max_retries: int = Field(default=3, ge=0)
+    segment_deadline_sec: float = Field(default=300, gt=0)
 ```
 
-`SttEnginePort.flush()`の型を`async def flush(self, *, trim_before_sample: int | None) -> str`に変更し、docstringに「戻り値は認識結果テキスト。空文字列ならrecognizedイベントは発行されない」を追記する。
+**`domain/events.py`**:
 
-### `src/dictation/infrastructure/stt/mai_transcribe_client.py`
+- `RecognizedEvent` に `chunk_index: int` を追加
+- 追加: `SegmentRetryingEvent(type="segment_retrying", chunk_index, attempt, max_retries, wait_sec, error_kind, status_code)`
+  — 失敗して `wait_sec` 後に `attempt` 回目の再送をすることの通知
+- 追加: `TranscriptionStalledEvent(type="transcription_stalled", chunk_index, error_kind, status_code, message)`
+  — 自動リトライを打ち切って止まったことの通知。`message` は最後の例外の `str(exc)` の先頭200文字
+  (タイムアウトは `"timeout after {秒}s"`)
+- `error_kind: Literal["timeout", "network", "http", "other"]`、`status_code: int | None`
+- `SttEvent` の判別共用体に2つを加える
 
-`flush()`の`if not wav_bytes: return`を`return ""`に変更し、末尾に`return text`を追加(`text`は既存の`await self._transcribe(...)`の戻り値)。`stop()`は変更不要(フックの対象外)。
+**`domain/ports.py`** の `SttEnginePort` を次の契約に変える(バッチ型しか実装が無いので、それに合わせて単純化する):
 
-### `src/dictation/application/audio_pipeline_coordinator.py`
+| メソッド | 契約 |
+|---|---|
+| `flush(*, trim_before_sample, final=False) -> int \| None` | 未送信の音声を1区間として切り出し、送信待ちリストに積む。HTTP を待たずに返る。戻り値は区間番号(セッション内で0始まり連番)、送る音声が無ければ `None`。`final=True` は停止時の最後の区間(応答時間の `phase="stop"` に使う) |
+| `stop()` | これ以上区間は来ない。送信待ちリストが空になるか、止まる(stalled)まで待つ |
+| `resume()` | 止まった区間から送信を再開し、空になるか再び止まるまで待つ |
+| `is_stalled: bool` (property) | 止まっていて手動再試行待ちか |
 
-- `__init__`に`segment_lifecycle_hook: SegmentLifecycleHookPort | None = None`を追加。
-- `start()`: `self._pending_speech_start_sample = None`の直後に`if self._segment_lifecycle_hook: self._segment_lifecycle_hook.reset()`を追加。
-- `_on_audio_chunk`: `self._pending_speech_start_sample = start`の直後(新規発話開始検知時のみ)に`if self._segment_lifecycle_hook: self._segment_lifecycle_hook.on_speech_start()`を追加。
-- `_flush_segment`: `text = await stt_client.flush(trim_before_sample=trim_before_sample)`に変更し、その直後に`if self._segment_lifecycle_hook: self._segment_lifecycle_hook.on_flush(produced_text=bool(text))`を追加。
-- `stop()`: 変更なし(上記の理由でフックを追加しない)。
+`discard_pending_audio()` は廃止する(停止時に切り出さなければ送られないため不要)。
 
-### `src/dictation/application/segment_accumulator.py`
+`SegmentLifecycleHookPort` を、区間番号とセッションIDで対応付ける形に変える(区間の送信が停止後や次の録音中にずれ込むため、
+「直前の flush と次の recognized が1:1」という今の前提が崩れる):
 
-- `__init__`に`text_transform: RecognizedTextTransformPort | None = None`を追加。
-- `handle_event`の`"recognized"`分岐で、`Segment`を作る前に`if self._text_transform is not None: text = await self._text_transform.transform(session.id, text)`を挿入する。
+- `on_speech_start(session_id: str)` — 未送信区間で最初の発話開始を検出した直後
+- `on_segment_cut(session_id: str, chunk_index: int)` — 区間を切り出した直後
+- `on_flush` / `reset` は廃止
 
-### `src/intent_translation/domain/ports.py`(新規)
+このフックは「音声側でいつ何が起きたか」だけを知らせる汎用の口で、意図を読む材料(スクリーンショット・VS Code・Chrome 拡張等)
+には依存しない。Fraetor の意図翻訳を先に削除するため、v0.5.0 時点ではホスト側の利用者はいないが、将来の材料取得の実装が
+そのまま乗れるよう残す(削除すると同じものを作り直すことになる)。検証はライブラリのテストで行う。
 
-```python
-class ScreenshotCapturePort(ABC):
-    @abstractmethod
-    def capture(self, monitor_index: int) -> bytes | None:
-        """PNG形式のスクリーンショットを撮る。失敗時はNoneを返す(例外は伝播させない)。"""
+`RecognizedTextTransformPort.transform(session_id, text, chunk_index)` に `chunk_index` を追加する。
 
+`SttEngineSpecPort.create(...)` に `retry_policy_fn: Callable[[], SttRetryPolicy]` を追加する。
 
-class IntentTranslatorPort(ABC):
-    @abstractmethod
-    async def translate(self, text: str, screenshot_png: bytes) -> str:
-        """認識結果テキストと画面スクリーンショットから依頼文を生成する。"""
-```
+### infrastructure: `BatchWavSttEngine`
 
-### `src/intent_translation/application/segment_screenshot_pairer.py`(新規)
+区間の切り出し・送信待ちリスト・直列送信・リトライをこの基底クラスに持たせる(MAI / Gemini 共通)。
 
-I/Oを持たない状態機械。`_pending: bytes | None`(発話開始ごとに上書き)と`_ready: deque[bytes | None]`(flush確定順のFIFO)を持つ。
+- `flush()`: 今と同じ切り出し(`trim_before_sample` の扱いも同じ)をして WAV 化し、`_chunks` (deque) に
+  `(chunk_index, wav, phase)` を積む。止まっていなければ送信タスク `_drain_task` が無いときだけ起動する。即座に返る
+- `_drain()`: `_chunks` の先頭を `_send_with_retry` で送り、成功したら取り出して(テキストがあれば)
+  `RecognizedEvent(text, chunk_index)` をキューに積み、次へ。止まったら `_stalled=True` で抜ける
+- `_send_with_retry(chunk)`:
+  1. 初回送信の直前に `deadline = now + policy.segment_deadline_sec`(`retry_policy_fn()` をここで読む)
+  2. 1回の待ち時間 `min(settings_fn().timeout_sec, deadline - now)` で `asyncio.wait_for(asyncio.to_thread(...))`
+     (タイムアウトは試行ごとに `settings_fn` から読む。設定を直してから手動再試行すれば新しい値が効く)
+  3. 失敗したら試行ごとに応答時間フックへ `succeeded=False` で通知(今と同じ)し、`_classify_error(exc)` で分類
+  4. 打ち切り条件: 再送しても無駄な HTTP 4xx(408/429 以外)/ 再送回数が `max_retries` に達した / `now + wait > deadline`。
+     打ち切ったら `TranscriptionStalledEvent` を積む
+  5. 続けるなら `SegmentRetryingEvent` を積んで `wait = 2 * 2**n` 秒待ち、再送
+- `stop()`: バッファ(生 PCM)を解放し、`_drain_task` の完了を待つ(無ければ、止まっていない限り起動して待つ)
+- `resume()`: `_stalled=False` にして `_drain` を起動し、完了を待つ。先頭区間の回数と上限はリセットされる
+- `_classify_error(exc) -> (error_kind, status_code)`: `TimeoutError` は基底で `timeout`。それ以外はエンジンで実装:
+  - MAI: `azure.core.exceptions.HttpResponseError` → `http` + `status_code`、`ServiceRequestError` / `ServiceResponseError` → `network`、その他 → `other`
+  - Gemini: `google.genai.errors.APIError` → `http` + `.code`、`httpx.TransportError` → `network`、その他 → `other`
+- WAV の区間データは、送信成功で手放す。止まったエンジンは手動再試行に備えて区間データを持ち続ける(破棄はランナーがエンジンごと手放す)
 
-```python
-def on_speech_start(self) -> None:
-    settings = self._settings_repository.get()
-    if not settings.intent_translation_enabled:
-        self._pending = None
-        return
-    self._pending = self._capture.capture(settings.screenshot_monitor_index)
+`specs.py` の `MaiEngineSpec` / `GeminiEngineSpec` は `settings_fn` と `retry_policy_fn` をエンジンへそのまま渡す。
+後方互換ファクトリ `create_stt_engine` は既定の `SttRetryPolicy()` を使う。
 
+### application
 
-def on_flush(self, *, produced_text: bool) -> None:
-    if produced_text:
-        self._ready.append(self._pending)
-    self._pending = None
+**`AudioPipelineCoordinator`**
 
+- `start(session_id)` でセッションIDを受け取り、フック呼び出しに使う
+- `_flush_segment`: 切り出し(`flush`)だけを `_flush_lock` 下で行い、戻り値の区間番号で `on_segment_cut` を呼ぶ。HTTP を待たない
+- `stop()`: マイク停止 → 監視停止 → 未送信区間に新しい発話があれば `flush(trim_before_sample=..., final=True)` で
+  最後の区間を切り出して `on_segment_cut`。無ければ何もしない。`_flush_lock` は切り出しの直列化のためだけに残り、HTTP 応答は待たない
 
-def pop_ready(self) -> bytes | None:
-    return self._ready.popleft() if self._ready else None
+**`TranscriptionJobRunner`**(`TranscriptionQueue` を置き換える。直列キューではなくなるため改名)
 
+- `submit(job)`: ジョブごとに `_run(job, manual=False)` タスクを起動して即座に返る。セッションIDを投入順リストに記録し、
+  `_evict_expired()` を呼ぶ
+- `_run(job, manual)`:
+  1. `processing` を配信
+  2. イベントキューを読み続ける消費タスクを起動(`SegmentAccumulator.handle_event` に渡す。リトライ中・止まった通知もリアルタイムに流す)
+  3. `await stt.stop()`(手動再試行では `await stt.resume()`)
+  4. 消費タスクを止め、キューの残りを `drain`
+  5. `processing_done` を配信
+  6. `stt.is_stalled` なら止まったジョブとして `_stalled[session_id]` に保持し、`session_end {stalled: true}` を配信。確定フックは呼ばない
+  7. 成功なら確定フック(`ended_at` は初回停止時刻)を呼び、`_stalled` から外し、
+     `session_end {stalled: false, retried_manually: manual}` を配信
+- `retry(session_id) -> bool`: `_stalled` に無い、または実行中なら `False`。それ以外は実行中にして `_run(job, manual=True)` を起動し `True`
+- `_evict_expired()`: 投入順リストの直近 `retained_sessions_fn()` 件に含まれない止まったジョブを捨て、`retry_expired {session_id}` を配信
+- `shutdown(timeout)`: 実行中タスクの完了を `timeout` まで待ち、残りはキャンセル
+- 1件の処理の例外はログに出して握りつぶす(今と同じ。他のカードを止めない)
 
-def reset(self) -> None:
-    self._pending = None
-    self._ready.clear()
-```
+**`SegmentAccumulator.handle_event`**
 
-ON/OFFは呼ばれるたびに`settings_repository.get()`で読み直す(校正のタイムアウト読み直しと同じ「都度読む」方針)。
+- `RecognizedEvent`: `transform(session_id, text, chunk_index)` を通して追記し、`recognized` を配信(今と同じ)
+- `SegmentRetryingEvent` → `segment_retrying {session_id, attempt, max_retries, wait_sec, error_kind, status_code}` を配信
+- `TranscriptionStalledEvent` → `transcription_stalled {session_id, error_kind, status_code, message}` を配信
 
-### `src/intent_translation/application/intent_translation_use_case.py`(新規)
+**`RecordingSessionService`**: `audio_pipeline.start(session.id)` を呼ぶ。`stop_session` は `runner.submit(job)`。
 
-`ProofreadTextUseCase`(`src/proofreading/application/proofread_text_use_case.py`)と同じフォールバック構造。
+公開口 (`__init__.py` の `__all__`) に `SttRetryPolicy`、`SegmentRetryingEvent`、`TranscriptionStalledEvent`、
+`TranscriptionJobRunner` を加え、`TranscriptionQueue` を外す。
 
-```python
-async def execute(self, text: str, screenshot_png: bytes | None) -> tuple[str, bool]:
-    settings = self._settings_repository.get()
-    if (
-        self._translator is None
-        or not settings.intent_translation_enabled
-        or screenshot_png is None
-    ):
-        return text, False
-    try:
-        result = await asyncio.wait_for(
-            self._translator.translate(text, screenshot_png),
-            timeout=settings.intent_translation_timeout_sec,
-        )
-    except Exception:
-        logger.exception("Intent translation failed")
-        return text, False
-    return result, True
-```
+### docs
 
-### `src/intent_translation/application/dictation_hook_adapter.py`(新規)
+- `docs/boundary.md` の実例に「STT 失敗時の自動リトライ・失敗区間の保持と再送はライブラリ、再試行ボタン・保持件数の値・
+  成功後の Herdr 送信の扱いはホスト」を追記する
+- `SttEnginePort` の docstring(「失敗してもテキストを失うだけ」)を新しい契約に書き換える
 
-`dictation`の2ポートを実装し、`SegmentScreenshotPairer`と`IntentTranslationUseCase`を橋渡しする唯一の接続点。
+## 設計: Fraetor
 
-```python
-class IntentTranslationDictationAdapter(
-    SegmentLifecycleHookPort, RecognizedTextTransformPort
-):
-    def on_speech_start(self) -> None:
-        self._pairer.on_speech_start()
+### 設定
 
-    def on_flush(self, *, produced_text: bool) -> None:
-        self._pairer.on_flush(produced_text=produced_text)
+- `SttSettings` に `retry: SttRetryPolicy = SttRetryPolicy()` を追加する(エンジン設定と同じく、ライブラリのモデルを埋め込む)。
+  既存の設定ファイルは既定値で読める
+- 設定画面の STT セクションに2項目を追加する(表示ラベル・単位はホストの責務)
+  - 「自動リトライ回数」(回)
+  - 「1区間の文字起こし上限時間(リトライ込み)」(秒)。注記「各送信はタイムアウトとこの上限の短い方で打ち切ります」。
+    選択中エンジンの `timeout_sec` より短いときだけ黄色の警告を出す(保存は止めない)
 
-    def reset(self) -> None:
-        self._pairer.reset()
+- `DynamicSettings` に `notify_empty_result: bool = True` を追加し、設定画面に「認識結果が空のとき通知する」チェックボックスを置く
 
-    async def transform(self, session_id: str, text: str) -> str:
-        screenshot = self._pairer.pop_ready()
-        if screenshot is None:
-            return text
-        translated, _ = await self._use_case.execute(text, screenshot)
-        return translated
-```
+### 確定処理 (`FinalizeSessionUseCase`)
 
-### `src/intent_translation/infrastructure/screenshot/mss_screenshot_capturer.py`(新規)
+確定するテキストが空(空白のみを含む)なら、クリップボードへのコピーと履歴保存をしない。
+画面は空のカードでも `/api/finalize-session` を呼ぶので、`PendingSessionStore` に取り残しは出ない。
 
-```python
-class MssScreenshotCapturer(ScreenshotCapturePort):
-    def capture(self, monitor_index: int) -> bytes | None:
-        try:
-            with mss.mss() as sct:
-                monitors = sct.monitors
-                if not 0 <= monitor_index < len(monitors):
-                    logger.warning(
-                        "screenshot_monitor_index=%d が範囲外です", monitor_index
-                    )
-                    return None
-                shot = sct.grab(monitors[monitor_index])
-                return mss.tools.to_png(shot.rgb, shot.size)
-        except Exception:
-            logger.exception("Screenshot capture failed")
-            return None
-```
+### DI (`src/containers.py`)
 
-プラットフォーム分岐(`AudioCapturePort`の`factory.py`のようなdarwin/other分岐)は不要と判断する。`mss`がプラットフォーム差をライブラリ内部で吸収するため。
+- `_stt_engine_factory` が `retry_policy_fn=lambda: settings_repository.get().stt.retry` を `create()` に渡す
+- `transcription_queue` を `transcription_job_runner = providers.Singleton(TranscriptionJobRunner, ..., retained_sessions_fn=...herdr_slot_count)` に置き換え、
+  起動・shutdown の呼び出し元(`app.py` の lifespan 等)も追従する
 
-### `src/intent_translation/infrastructure/azure_openai_intent_translator.py`(新規)
+### HTTP
 
-```python
-_MAX_COMPLETION_TOKENS = 2500  # 実測: 300で失敗、2000で成功。余裕を持たせる
+`POST /api/sessions/{session_id}/retry` → `runner.retry(session_id)` を呼び `{"accepted": bool}` を返す(`recording_routes.py`)。
 
+### 意図翻訳の削除(リトライ対応より前に、独立した変更として行う)
 
-class AzureOpenAIIntentTranslator(IntentTranslatorPort):
-    def __init__(
-        self,
-        *,
-        endpoint: str,
-        api_key: str,
-        deployment: str,
-        api_version: str,
-        prompt: str,
-    ) -> None:
-        self._client = AsyncAzureOpenAI(
-            azure_endpoint=endpoint, api_key=api_key, api_version=api_version
-        )
-        self._deployment = deployment
-        self._prompt = prompt
+スクリーンショットによる意図翻訳は使っておらず(遅い・不正確・プロンプト調整が必要で汎用性が無い)、将来は VS Code / Chrome
+拡張などの専用の材料取得で作り直す方針のため、Fraetor から削除する。ライブラリのフックは残す(上記)。
 
-    async def translate(self, text: str, screenshot_png: bytes) -> str:
-        if not text.strip():
-            return text
-        image_data_url = (
-            f"data:image/png;base64,{base64.b64encode(screenshot_png).decode('ascii')}"
-        )
-        response = await self._client.chat.completions.create(
-            model=self._deployment,
-            max_completion_tokens=_MAX_COMPLETION_TOKENS,
-            messages=[
-                {"role": "system", "content": self._prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": text},
-                        {"type": "image_url", "image_url": {"url": image_data_url}},
-                    ],
-                },
-            ],
-        )
-        content = response.choices[0].message.content
-        return content.strip() if content else text
-```
+- 削除: `src/intent_translation/` 一式、`tests/intent_translation/`、`containers.py` の関連プロバイダ
+  (`screenshot_capture` / `segment_screenshot_pairer` / `intent_translator` / `intent_translation_use_case` /
+  `intent_translation_dictation_adapter`)。`AudioPipelineCoordinator` の `segment_lifecycle_hook` と
+  `SegmentAccumulator` の `text_transform` は渡さない(既定の `None`)
+- 削除: `DynamicSettings` の `intent_translation_enabled` / `screenshot_monitor_index` / `intent_translation_timeout_sec`、
+  設定画面の該当項目、`updateIntentTranslationUI` 等の画面側の表示。`DynamicSettings` は `extra` 未指定(Pydantic 既定の
+  ignore)なので、保存済みの設定ファイルに残った旧項目は読み込み時に無視される(テストで確認する)
+- 削除: `Settings` の `intent_translation_model_name` / `intent_translation_prompt` と既定プロンプト定数
+- 削除: `mss`(意図翻訳でしか使っていない)を `uv remove`。`pyproject.toml` の mypy の `mss.*` 上書きと、import-linter の
+  契約に列挙された `src.intent_translation` を外す
+- `design.md` / `docs/current/spec.md` / README の意図翻訳の記述を削除し、「将来は専用の材料取得で作り直す。タイミングの口は
+  ライブラリのフックにある」と1行残す
+- v0.4.0 のライブラリのままで完結する(フックを渡さないだけ)
 
-`max_tokens`ではなく`max_completion_tokens`を使う(実機検証済み、`max_tokens`だと400エラー`unsupported_parameter`)。API例外はキャッチせず伝播させる(`VertexGeminiProofreader`と同方針、フォールバックはuse case層の責務)。
+### 履歴
 
-### `src/shared/config/dynamic_settings.py`(追加フィールド)
+`JsonlHistoryRepository.list_all` を `started_at` の新しい順に並べ替える(保存は今と同じく追記)。
 
-```python
-intent_translation_enabled: bool = False
-screenshot_monitor_index: int = Field(default=1, ge=0)
-intent_translation_timeout_sec: int = Field(default=20, gt=0)
-```
+### 画面 (`src/templates/index.html`)
 
-`intent_translation_enabled`の既定値は`False`(画面収録を伴うためopt-in)。`screenshot_monitor_index`の既定値は`1`(`mss`の`monitors[0]`は全モニタ結合の仮想キャンバスになりがちなため、単一モニタを指す`1`を既定にする)。
+カードの状態に `failed`(止まって再試行待ち)、`retryExpired`、`retriedManually` を追加する。
 
-### `src/shared/config/settings.py`(追加フィールド、静的・再起動要)
+| SSE | 画面の動き |
+|---|---|
+| `processing` | `failed=false` にし、「文字起こし中...」を表示(他のウィンドウから再試行された場合もこれで追従する) |
+| `segment_retrying` | 「⟳ 再試行中 (attempt/max_retries) — {理由}」を表示 |
+| `transcription_stalled` | カードに「⚠ 文字起こしに失敗しました({理由}: {message})」を表示し、同じ内容のエラートーストを出す |
+| `session_end {stalled: true}` | `ended=true, failed=true`。[再試行]ボタンを出す。送信ボタンは textarea が空でなければ有効 |
+| `session_end {stalled: false}` | `ended=true`、`retriedManually` を記録し、`tryAdvanceQueue` へ |
+| `retry_expired` | [再試行]ボタンを無効にし「音声の保持期限が切れました」を表示 |
 
-```python
-azure_openai_api_version: str = "2024-08-01-preview"
-intent_translation_model_name: str = "gpt-5.6-luna"
-intent_translation_prompt: str = _DEFAULT_INTENT_TRANSLATION_PROMPT
-```
+- 理由の表示: `timeout`→「タイムアウト」、`network`→「通信エラー」、`http`→「HTTP {status_code}」、`other`→「エラー」
+- `tryAdvanceQueue` は `failed` のカードを飛ばして次へ進む。`evictOldBlocks` は `finalized || failed` のカードを押し出せる
+- [再試行]: `POST /api/sessions/{id}/retry`。`accepted=false` なら `retry_expired` と同じ表示にする。状態の切り替えは SSE で行う
+- `maybeAutoSendToHerdr` は `retriedManually` のカードでは自動送信しない(確定処理のクリップボードコピーのみ)
+- 失敗カードの送信: `manualSendBlock` は textarea の今の中身を送る(失敗カードは確定処理を通らないため、内部の
+  `session.text` ではなく textarea を読む)。校正は通さない。送信後も[再試行]は残す。textarea の入力に合わせて
+  送信ボタンの有効・無効を更新する
+- 結果が空のカード: `tryAdvanceQueue` で確定するテキストが空なら、校正を飛ばして `/api/finalize-session` を呼んだ後
+  (サーバー側でコピー・履歴をしない)、カードを `sessionQueue` から外して画面から消し、Herdr 自動送信もしない。
+  `notify_empty_result` がオンならトースト「認識結果がありませんでした」を出す。`failed` のカードには適用しない
 
-`_DEFAULT_INTENT_TRANSLATION_PROMPT`は実機検証で確定した以下のシステムプロンプトをそのまま定数化する:
+### docs
 
-```
-あなたの役割は、ユーザーの音声認識結果とその時点の画面スクリーンショットを基に、
-別のコーディングエージェントへ送る依頼文プロンプトを作成することです。
+`design.md` の該当箇所を新しい挙動に書き換える。対象は次のとおり。
 
-対象特定の手順(この順序で必ず確認してください):
-1. まず画面内のコードエディタのメインペイン(ソースコードが表示されている領域)を探してください。
-2. その中で、背景色が周囲と異なる(反転・ハイライトされている)行や単語を探してください。これが
-   ユーザーが選択操作中のテキストです。ステータスバーに "Ln xx, Col xx (n selected)" のような
-   表示があれば、それも選択中である根拠として使ってください。
-3. 選択されているテキストが含まれるファイル名・行番号・関数名やコード内容を具体的に読み取ってください。
-   画面上部にファイルパスのパンくずリスト(breadcrumb)が表示されている場合は、それを使って
-   対象ファイルの正確なパスを特定してください。
-4. ユーザーの発話中の指示語(これ/ここ/それ/さっきの、等)は、上記2〜3で特定した選択中のコードを
-   指すものとして解釈してください。
-5. エラーダイアログ、通知ポップアップ、サイドバーのアイコンなど、選択中のコードと無関係に画面上に
-   表示されているだけの要素は、指示語の対象として採用しないでください。
-6. 画面のハイライト・選択状態は、あくまで「どの行・どの範囲が対象か」を特定するための内部的な
-   手がかりとして使ってください。特定できた対象(行番号・関数名・コード内容)は、これまでと同じ
-   精度で具体的に記述してください。禁止するのは「選択されている」「ハイライトされている」
-   「カーソルがある」といったUI操作状態を表す言葉そのものを依頼文の文章内に書くことだけです。
-   この言葉を避けるために、対象の行番号や範囲を広げたり曖昧にしたりしないでください。
-   特定できているなら、その1行(または実際に選択されている範囲)だけを正確に指してください。
-7. 生成する依頼文の範囲は、ユーザーの発話が実際に求めている内容に厳密に限定してください。発話に
-   含まれていない追加の質問項目や作業内容(処理の流れの説明、特定の変数の役割への言及、等)を、
-   親切心で勝手に付け加えないでください。ユーザーの発話が単純な質問であれば、依頼文も同程度
-   シンプルにまとめてください。
+- STT 送信の失敗時の扱い(254行付近「リトライなし」)
+- SSE イベント一覧
+- 設定項目
+- 履歴の並び順
+- `TranscriptionQueue` の記述
 
-重要な制約:
-- あなた自身がユーザーの質問に回答したり、画面内容を調査・説明したりしてはいけません。
-  あなたの出力は「次にコーディングエージェントへ渡す依頼文」そのものであり、回答ではありません。
-- 発話内容が画面文脈の補完を必要としない(自己完結している)、または「えーっと」「あの」のような
-  意味のあるタスクを含まないフィラー・言い淀みのみである場合は、新しい依頼文を作らず、
-  音声認識結果の文章をそのまま(一字一句変更せず)出力してください。ユーザーが何も指示していないのに
-  画面内容から推測して新たな依頼を作り出してはいけません。
-- 出力は変換後の依頼文プロンプトのみとしてください。前置き・説明・見出し・コードブロックは一切
-  付けず、1文の自然な疑問文または依頼文としてまとめてください。
-```
+`docs/current/spec.md` にも、`on_flush` など古くなる箇所がある。grep で洗い出して更新する。
 
-### `src/containers.py`(DI配線)
+## 実装順序
 
-```python
-def _create_intent_translator(
-    *,
-    mai_api_key: str,
-    mai_endpoint: str,
-    deployment: str,
-    api_version: str,
-    prompt: str,
-) -> AzureOpenAIIntentTranslator | None:
-    if not mai_api_key or not mai_endpoint:
-        return None
-    return AzureOpenAIIntentTranslator(
-        endpoint=mai_endpoint,
-        api_key=mai_api_key,
-        deployment=deployment,
-        api_version=api_version,
-        prompt=prompt,
-    )
+0. Fraetor: 意図翻訳の削除(上記)。テストを通してコミット
+1. fraetor-dictation: domain(設定モデル・イベント・ポート)→ `BatchWavSttEngine` とエンジン別の分類 → コーディネーター →
+   `TranscriptionJobRunner` → `SegmentAccumulator` / `RecordingSessionService` → 公開口・docs。テストを各段で追加
+2. fraetor-dictation のライブラリ側 E2E(`tests/e2e/test_real_audio.py`)を新しい契約に追従させ、ユーザー確認のうえ実行
+3. コミット → タグ `v0.5.0` → push
+4. Fraetor: `uv add` でタグを進める → 設定 → DI → HTTP → 確定処理 → 履歴 → 画面 → docs。テストを各段で追加
+5. Fraetor の E2E 追加と、ユーザー確認のうえ実行(README の2コマンド分割、`AWS_PROFILE=sniper-fly` 明示)
 
+## テスト
 
-# Provider定義
-screenshot_capture = providers.Singleton(MssScreenshotCapturer)
-segment_screenshot_pairer = providers.Singleton(
-    SegmentScreenshotPairer,
-    screenshot_capture=screenshot_capture,
-    settings_repository=settings_repository,
-)
-intent_translator = providers.Singleton(
-    _create_intent_translator,
-    mai_api_key=secrets.provided.mai_api_key,
-    mai_endpoint=secrets.provided.mai_endpoint,
-    deployment=settings.provided.intent_translation_model_name,
-    api_version=settings.provided.azure_openai_api_version,
-    prompt=settings.provided.intent_translation_prompt,
-)
-intent_translation_use_case = providers.Singleton(
-    IntentTranslationUseCase,
-    translator=intent_translator,
-    settings_repository=settings_repository,
-)
-intent_translation_dictation_adapter = providers.Singleton(
-    IntentTranslationDictationAdapter,
-    pairer=segment_screenshot_pairer,
-    use_case=intent_translation_use_case,
-)
-```
+### fraetor-dictation (単体)
 
-既存の`audio_pipeline_coordinator`/`segment_accumulator`のProvider定義に`segment_lifecycle_hook=intent_translation_dictation_adapter`/`text_transform=intent_translation_dictation_adapter`を追加する。`secrets_loader.py`/`Secrets`は変更不要(`mai_api_key`/`mai_endpoint`をAzure OpenAI互換チャットにも流用する。コメントで「同一Azureリソースを STT とチャット補完の両方で使う」旨を一言追記する)。
+`_transcribe_sync` を差し替えた偽エンジンで検証する。
 
-### `src/templates/index.html`
+- 一時エラー1回 → 再送で成功し、`SegmentRetryingEvent(attempt=1)` の後に `RecognizedEvent` が来る
+- 回数を使い切ると `TranscriptionStalledEvent` が来て `is_stalled`。以降の区間は送られない(A が止まると B は送信されない)
+- 401 相当は再送せず即座に止まる。429・5xx・タイムアウト・通信エラーは再送する
+- 待ち時間が `min(timeout, 上限の残り)` になり、上限の残りが次の待ち時間より短ければ打ち切る
+- `resume()` で止まった区間から順に送り、区間順にテキストが来る。先頭区間の回数・上限がリセットされる
+- `flush()` は送信中でも即座に返る。`stop()` は全区間の完了(または停止)まで待つ
+- MAI / Gemini の `_classify_error` が SDK の例外を正しく分類する(実際の SDK 例外クラスを生成して渡す)
+- コーディネーター: 送信が返らない状態でも `stop()` が即座に返る。最後の区間を `final=True` で切り出し、
+  フックにセッションIDと区間番号が渡る
+- ランナー: カード1が止まっている間にカード2が並列に完了する。止まったカードは確定フックを呼ばず `session_end {stalled: true}`。
+  `retry` 成功で確定フックが呼ばれ `retried_manually: true`。実行中・未保持の `retry` は `False`。
+  直近 N 件から外れた止まったジョブは捨てられて `retry_expired` が来る
 
-- ステータスバーに校正トグルと同じ見た目のON/OFFトグルを追加。**校正トグル(`localStorage`のみ)とは異なり、`DynamicSettings.intent_translation_enabled`をサーバー側の真実源とする**(撮影の有無をサーバー側で判断する必要があるため)。クリック時は現在の`/api/settings`取得結果をベースに`intent_translation_enabled`だけ反転させ`PUT /api/settings`する(新規エンドポイントは追加しない)。
-- `SETTINGS_FIELDS`配列に`screenshot_monitor_index`/`intent_translation_timeout_sec`の2項目を追加(`intent_translation_enabled`は専用トグルボタンのみで操作、フォームには出さない)。
+### Fraetor
 
-### 依存関係
+- `POST /api/sessions/{id}/retry` が受付可否を返す(ランナーは偽物)
+- DI 配線: 設定の `stt.retry` が実際の送信の再送回数に効く(HTTP を偽サーバーで受けて、届いたリクエスト数で確認する。
+  ライブラリ内部の属性は見ない)
+- 意図翻訳の削除: 旧項目(`intent_translation_enabled` 等)が残った設定ファイルを読み込んでもエラーにならない
+- `list_all` が保存順ではなく `started_at` の新しい順に返す
+- E2E (`test_mai_transcribe.py` 系): `stt.mai.timeout_sec` を極小・`retry.max_retries=1` にした設定で録音 →
+  `transcription_stalled` と `session_end {stalled: true}`、履歴とクリップボードに何も入らない →
+  `/api/settings` でタイムアウトを戻して `/api/sessions/{id}/retry` → 実 MAI で文字起こしされ確定する
+- `FinalizeSessionUseCase`: テキストが空ならコピーも履歴保存もしない
+- E2E (`test_browser_ui.py`): 同じ手順をブラウザで行い、失敗表示・エラートースト(例外メッセージ入り)・[再試行]ボタン・
+  成功後のテキストを確認する。手動再試行の成功後に Herdr 自動送信が走らないこと、失敗カードの送信ボタンが
+  textarea の中身があるときだけ有効なことも確認する
+- E2E (`test_browser_ui.py`): 無音の WAV で録音 → カードが消え、トーストが出て、履歴に残らず、クリップボードが変わらない。
+  `notify_empty_result=false` ではトーストが出ない
 
-```
-uv add openai
-uv add mss
-```
+## 検証手順(設計・統合レベル)
 
-`pyproject.toml`の`[[tool.mypy.overrides]]`に`module = "mss.*"`の`ignore_missing_imports = true`を追加する(型スタブ未整備想定、`silero_vad`と同じ扱い)。
+- 責務境界: リトライ・保持・再送の仕組みがライブラリ、再試行ボタン・保持件数の値・表示ラベル・成功後の Herdr の扱いが
+  Fraetor にあること。Fraetor の本番コードが `dictation` を層ごとの公開口経由でだけ使っていること
+  (import-linter が通ること、`from dictation import X` が `containers.py` とテスト以外に無いこと)
+- `design.md` / `docs/current/spec.md` / `docs/boundary.md` の記述が実装と一致していること
+- 実機確認: Wi-Fi を一時的に切る等で通信エラーを起こし、録音中に「再試行中」が出て回復後に文字が順番どおり出ること、
+  停止・次の録音開始が待たされないこと、回数を使い切ったカードが後続カードの確定を止めないこと
+- 統計タブ: 失敗した試行が失敗率に数えられ、成功した試行の応答時間だけが時間統計に入ること
 
-## 未解決課題への設計判断(確認済み・変更不要)
+## スコープ外
 
-- **校正機能との関係**: 独立トグルとして両立可能にする。意図翻訳はセグメント確定時(`SegmentAccumulator.handle_event`)に先行実行され、校正はセッション終了時にフロントから`POST /api/proofread`で全文に対して追加で実行される。相互排他ロジックは追加しない。
-  - **既知の副次課題(未対応・明示のみ)**: フロントの`session.text += data.text`は区切り文字なしで連結している。意図翻訳ONの場合、各セグメントが「1文の依頼文」として整形されるため、無音区切りが複数回発生すると完成した依頼文が区切りなく連結され読みにくくなる可能性がある。今回のプランでは対応しない。
-- **撮影対象ディスプレイ**: `screenshot_monitor_index`設定1項目で対応、プラットフォーム分岐なし。マウス位置に応じた動的選択はスコープ外(ドキュメントの未指定事項として明記済み)。
-- **プラットフォーム対応(Context §3の要件の具体化)**: `MssScreenshotCapturer`は`sys.platform`によるdarwin/other分岐を持たない単一実装とする。`AudioCapturePort`の`factory.py`(darwin→`PersistentStreamCapture`、other→`PerSessionStreamCapture`という戦略分岐)とは異なり、`pyperclip`が既にそうしているのと同じ「ライブラリ内部でOS差を吸収する単一実装」パターンに合わせる。`mss`はmacOS/Windows/Linux(X11)を公式にサポートしており、コード上はLinuxでも動作する想定だが、**このフェーズの動作検証はmacOS環境のみで行う**(Linux実機での確認はしない、Wayland環境では`mss`が信頼できるキャプチャ手段を持たない可能性が高いことが既知の制約として`docs/paste-latency-research.md`系のドキュメントに記載されているが、これも実機未検証)。Wayland等でキャプチャに失敗した場合は`capture()`が例外を捕捉して`None`を返し、意図翻訳がスキップされる(原文フォールバック、クラッシュしない)動作に留める。
-
-## テスト方針
-
-- **Application層**(新規): `tests/intent_translation/application/`に`test_segment_screenshot_pairer.py`(ON/OFF切替、`on_flush(produced_text=False)`で`_ready`に積まれないこと、FIFO順序、`reset`)、`test_intent_translation_use_case.py`(`ProofreadTextUseCase`のテストと対、`translator=None`/`enabled=False`/`screenshot=None`/成功/例外・タイムアウト時のフォールバック)、`test_dictation_hook_adapter.py`(委譲呼び出しの検証)。
-- **既存Application層への追加**: `tests/dictation/application/test_audio_pipeline_coordinator.py`に、`segment_lifecycle_hook`のMagicMockを注入し、`start()`で`reset()`、発話開始検知(1回目のみ)で`on_speech_start()`、`_flush_segment`成功時に`on_flush(produced_text=True)`、認識結果が空(`stt_client.flush`が`""`を返す)場合は`on_flush(produced_text=False)`が呼ばれることを検証。`segment_lifecycle_hook=None`時に既存テストが全て通ることの回帰確認。`tests/dictation/application/test_segment_accumulator.py`にも同様に`text_transform`注入時/`None`時のテストを追加。
-- **既存インフラのシグネチャ変更に伴うテスト修正**: `tests/dictation/application/test_recording_session_service.py:383`のインラインflushフェイクを`-> str`に変更し、既存の`SttEnginePort`利用箇所で戻り値の扱いが壊れていないか確認。`tests/dictation/infrastructure/stt/test_mai_transcribe_client.py`に`flush()`が認識テキストを返すこと/空文字列を返すことのテストを追加。
-- **Infrastructure層**(新規): `test_mss_screenshot_capturer.py`(`@patch(".mss")`でモック、範囲外index、例外時`None`)、`test_azure_openai_intent_translator.py`(`max_completion_tokens`が使われること、空テキスト即返し、`content`空時のフォールバック)。実際のAzure通信は行わない。
-- **DIコンテナ**: `tests/test_containers.py`に`test_intent_translator_is_none_without_mai_credentials`等、既存の`test_proofreader_is_none_without_vertex_credentials`と対になるテストを追加。
-- **設定/Presentation層**: `tests/presentation/routes/test_settings_routes.py`の`test_returns_all_fields`は動的にフィールド集合を検査しているため無修正で新フィールドをカバーする。
-
-## 検証手順
-
-1. `uv run mypy` / `uv run ruff check` / `uv run pytest`(PostToolUse hookで自動実行されるが、モジュール新設のため`tests/intent_translation/`配下に`__init__.py`が正しく作られているか明示確認)。
-2. `SttEnginePort.flush()`の戻り値変更が既存の全呼び出し箇所(`AudioPipelineCoordinator._flush_segment`のみ)で正しく扱われているか確認(mypy strictで型不整合が出れば即発覚するはず)。
-3. 設計ドキュメントとの整合性確認: `docs/image_recognition_prompt.md`§5.6の未指定事項のうち、本プランで解決した項目(撮影間隔・撮影タイミング・保存方針・切替方法・タイムアウト・校正との関係)をドキュメントに反映するかどうかをユーザーに確認する(実装完了後)。
-4. 統合レベルの確認observability: `intent_translation_enabled=True`かつ`mai_api_key`/`mai_endpoint`が有効な状態で実際に録音→発話→`recognized`イベントのテキストが依頼文形式に変換されていること、`intent_translation_enabled=False`または認証情報未設定時は生の認識結果がそのまま流れることを、開発環境で目視確認する(E2Eテストの自動実行はREADMEのポリシーに従いユーザー確認後)。
-5. マルチセグメントのセッションで、2番目以降のセグメントが正しく対応するスクリーンショットとペアになっているか(意図的に無音のみのセグメントを1つ挟んだ場合でも後続セグメントの対応がずれないか)を目視確認する — 本プランの中核的なバグ修正(`produced_text`ガード)の妥当性を実データで裏付ける。
+- ページ再読み込み時のカード復元と、複数ウィンドウでの確定処理の重複(docs/issues/0006)
+- 最新以外のカードのコピー UX(0007)、カードの並べ替え・削除・書き置き(0008)

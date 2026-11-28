@@ -43,6 +43,32 @@ class TestToggleRecording:
         assert response.json() == {"recording": False}
 
 
+class TestRetrySession:
+    def test_returns_accepted_when_runner_accepts(self, client: TestClient) -> None:
+        # lifespan の終了時に `await runner.shutdown()` されるため AsyncMock にする
+        runner = AsyncMock()
+        runner.retry = MagicMock(return_value=True)
+        client.app.state.transcription_job_runner = runner  # type: ignore[attr-defined]
+
+        response = client.post("/api/sessions/abc/retry")
+
+        assert response.status_code == 200
+        assert response.json() == {"accepted": True}
+        runner.retry.assert_called_once_with("abc")
+
+    def test_returns_not_accepted_when_runner_rejects(self, client: TestClient) -> None:
+        """保持期限切れ・実行中などで受け付けなくても、エラーにはしない。"""
+        # lifespan の終了時に `await runner.shutdown()` されるため AsyncMock にする
+        runner = AsyncMock()
+        runner.retry = MagicMock(return_value=False)
+        client.app.state.transcription_job_runner = runner  # type: ignore[attr-defined]
+
+        response = client.post("/api/sessions/abc/retry")
+
+        assert response.status_code == 200
+        assert response.json() == {"accepted": False}
+
+
 class TestEventsSSE:
     async def test_sends_keepalive(self, client: TestClient) -> None:
         """keepalive間隔経過後にkeepaliveイベントが生成される。"""

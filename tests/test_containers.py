@@ -3,19 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import responses
 from dependency_injector import providers
-from dictation import GeminiSettings, MaiSettings, SSEBroadcaster
+from dictation import GeminiSettings, MaiSettings, SSEBroadcaster, SttRetryPolicy
 from dictation.application.audio_pipeline_coordinator import (
     AudioPipelineCoordinator,
 )
 from dictation.application.recording_session_service import (
     RecordingSessionService,
 )
+from dictation.domain.models import RecordingSession, TranscriptionJob
+from dictation.domain.ports import SttCapabilities, SttEnginePort
 
 from src.containers import Container, _dynamic_float_fn
 from src.shared.config.dynamic_settings import DynamicSettings, SttSettings
@@ -39,6 +42,31 @@ _MAI_SECRETS = Secrets(
     vertex_sa_info={},
     vertex_project="",
 )
+
+
+def _stalling_job(session_id: str) -> TranscriptionJob:
+    """送信が止まって手動再試行待ちになるジョブ (エンジンは偽物)。"""
+    engine = MagicMock(spec=SttEnginePort)
+    engine.stop = AsyncMock()
+    engine.is_stalled = True
+    engine.capabilities = SttCapabilities(streaming=False, post_processing=True)
+    return TranscriptionJob(
+        session=RecordingSession(
+            id=session_id, segments=[], started_at=datetime.now(tz=UTC)
+        ),
+        stt_client=engine,
+        event_queue=asyncio.Queue(),
+        timed_out=False,
+    )
+
+
+async def _wait_for_event(
+    sub: asyncio.Queue[dict[str, str]], event: str
+) -> dict[str, str]:
+    while True:
+        message = await asyncio.wait_for(sub.get(), timeout=1)
+        if message["event"] == event:
+            return message
 
 
 def _extract_multipart_definition(body: bytes) -> dict[str, Any]:
@@ -100,41 +128,6 @@ class TestContainer:
         container = Container()
 
         assert container.proofreader() is None
-
-    def test_intent_translator_is_none_without_mai_credentials(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        for var in (
-            "FRAETOR_SSM_MAI_API_KEY",
-            "FRAETOR_SSM_MAI_ENDPOINT",
-            "FRAETOR_SSM_VERTEX_SA",
-        ):
-            monkeypatch.delenv(var, raising=False)
-        container = Container()
-
-        assert container.intent_translator() is None
-
-    def test_audio_pipeline_coordinator_receives_intent_translation_hook(
-        self,
-    ) -> None:
-        container = Container()
-
-        coordinator = container.audio_pipeline_coordinator()
-
-        assert (
-            coordinator._segment_lifecycle_hook
-            is container.intent_translation_dictation_adapter()
-        )
-
-    def test_segment_accumulator_receives_intent_translation_hook(self) -> None:
-        container = Container()
-
-        accumulator = container.segment_accumulator()
-
-        assert (
-            accumulator._text_transform
-            is container.intent_translation_dictation_adapter()
-        )
 
     def test_stt_engine_factory_creates_new_instance_each_call(self) -> None:
         """delegationで取得したFactoryを呼ぶたびに新規インスタンスを生成する。
@@ -256,6 +249,7 @@ class TestSettingsRepositoryWiring:
             )
             await engine.start()
             engine.feed_audio(b"\x00\x00" * 1600)
+            await engine.flush(trim_before_sample=None, final=True)
             await engine.stop()
             body = rsps.calls[0].request.body
 
@@ -266,6 +260,34 @@ class TestSettingsRepositoryWiring:
         assert definition["enhancedMode"]["modelOptions"] == {
             "transcribeStyle": "verbatim"
         }
+
+    async def test_stt_retry_setting_limits_resend_count(self) -> None:
+        """`stt.retry.max_retries` が、実際に送られる再送の回数に効く。
+
+        既定 (3回) と区別できる値にして、偽サーバーに届いたリクエスト数で
+        確認する。502 は SDK 自身は POST を再送しないため、届く回数は
+        ライブラリの自動リトライだけで決まる。
+        """
+        container = Container()
+        container.secrets.override(providers.Object(_MAI_SECRETS))
+        container.settings_repository().update(
+            DynamicSettings(stt=SttSettings(retry=SttRetryPolicy(max_retries=1)))
+        )
+        engine = container.stt_engine_factory()(asyncio.Queue())
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+            rsps.add(
+                responses.POST,
+                re.compile(r".*/speechtotext/transcriptions:transcribe.*"),
+                status=502,
+            )
+            await engine.start()
+            engine.feed_audio(b"\x00\x00" * 1600)
+            await engine.flush(trim_before_sample=None, final=True)
+            await engine.stop()
+            call_count = len(rsps.calls)
+
+        assert call_count == 2
+        assert engine.is_stalled
 
     def test_recording_session_service_receives_repository(self) -> None:
         container = Container()
@@ -282,20 +304,6 @@ class TestSettingsRepositoryWiring:
         use_case = container.proofread_text_use_case()
 
         assert use_case._settings_repository is container.settings_repository()
-
-    def test_intent_translation_use_case_receives_repository(self) -> None:
-        container = Container()
-
-        use_case = container.intent_translation_use_case()
-
-        assert use_case._settings_repository is container.settings_repository()
-
-    def test_segment_screenshot_pairer_receives_repository(self) -> None:
-        container = Container()
-
-        pairer = container.segment_screenshot_pairer()
-
-        assert pairer._settings_repository is container.settings_repository()
 
     def test_segment_silence_sec_is_read_at_call_time(self) -> None:
         """コーディネータは Singleton なので、閾値は callable 経由で都度読む。
@@ -321,13 +329,25 @@ class TestDynamicSettingsFn:
         assert fn() == 0.9
 
 
-class TestTranscriptionQueueWiring:
-    def test_receives_dictation_finalization_adapter(self) -> None:
+class TestTranscriptionJobRunnerWiring:
+    async def test_stalled_session_is_retained_for_herdr_slot_count(self) -> None:
+        """止まったカードを手動再試行できる件数が `herdr_slot_count` で決まる。
+
+        ランナーの内部属性ではなく、保持件数から外れたときに配信される
+        `retry_expired` と、`retry` の受付可否で確認する。
+        """
         container = Container()
+        container.settings_repository().update(DynamicSettings(herdr_slot_count=1))
+        runner = container.transcription_job_runner()
+        sub = container.broadcaster().subscribe()
 
-        queue = container.transcription_queue()
+        await runner.submit(_stalling_job("first"))
+        await _wait_for_event(sub, "session_end")
+        await runner.submit(_stalling_job("second"))
+        await _wait_for_event(sub, "retry_expired")
 
-        assert queue._finalization_hook is container.dictation_finalization_adapter()
+        assert runner.retry("first") is False
+        await runner.shutdown(timeout=1)
 
     def test_dictation_finalization_adapter_shares_pending_session_store(
         self,
