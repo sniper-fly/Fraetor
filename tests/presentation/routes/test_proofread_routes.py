@@ -4,9 +4,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
-from dictation.domain.models import Segment
-
-from src.transcript_history.domain.models import FinalizedSession
+from src.transcript_history.domain.models import FinalizedSession, Segment
 
 if TYPE_CHECKING:
     from starlette.testclient import TestClient
@@ -19,7 +17,7 @@ if TYPE_CHECKING:
 def _make_pending_session(session_id: str = "pending-session-id") -> FinalizedSession:
     return FinalizedSession(
         id=session_id,
-        segments=[Segment(id=0, text="校正済み。")],
+        segments=[Segment(chunk_index=0, text="校正済み。")],
         started_at=datetime(2026, 4, 4, 14, 28, 0, tzinfo=UTC),
         ended_at=datetime(2026, 4, 4, 14, 28, 15, tzinfo=UTC),
         timed_out=False,

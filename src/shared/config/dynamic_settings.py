@@ -54,6 +54,9 @@ class DynamicSettings(BaseModel):
     sound_volume: float = Field(default=0.3, ge=0.0, le=1.0)
 
     herdr_slot_count: int = Field(default=4, gt=0)
+    # 画面の表示ブロック数 (`herdr_slot_count`) とは別。止まったカードの音声を
+    # 再試行のために何枚まで残すか (ライブラリの保持係に渡す)。
+    stalled_audio_retention_count: int = Field(default=5, ge=0)
 
     # 全区間が成功したのに認識結果が空だったカードを消すとき、トーストで知らせるか
     notify_empty_result: bool = True

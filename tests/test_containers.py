@@ -1,24 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
-from datetime import UTC, datetime
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+import wave
+from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 import responses
 from dependency_injector import providers
-from dictation import GeminiSettings, MaiSettings, SSEBroadcaster, SttRetryPolicy
-from dictation.application.audio_pipeline_coordinator import (
-    AudioPipelineCoordinator,
-)
-from dictation.application.recording_session_service import (
+from dictation import (
+    GeminiSettings,
+    MaiSettings,
     RecordingSessionService,
+    SSEBroadcaster,
+    SttRetryPolicy,
 )
-from dictation.domain.models import RecordingSession, TranscriptionJob
-from dictation.domain.ports import SttCapabilities, SttEnginePort
 
 from src.containers import Container, _dynamic_float_fn
 from src.shared.config.dynamic_settings import DynamicSettings, SttSettings
@@ -29,11 +28,22 @@ from src.transcript_history.application.finalize_session_use_case import (
 from src.transcript_history.infrastructure.jsonl_history_repository import (
     JsonlHistoryRepository,
 )
-from tests.fakes import InMemorySettingsRepository
+from tests.fakes import (
+    SPOKEN_PCM,
+    InMemorySettingsRepository,
+    OneShotAudioCapture,
+    SpeakingVad,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _DEFINITION_PART = re.compile(
     rb'name="definition"[^\r]*\r\n(?:[^\r]+\r\n)*\r\n(.*?)\r\n--', re.DOTALL
 )
+_MAI_URL = re.compile(r".*/speechtotext/transcriptions:transcribe.*")
+_GEMINI_CLIENT = "dictation.infrastructure.stt.gemini_transcribe_client.genai.Client"
+_GEMINI_SA = "dictation.infrastructure.stt.gemini_transcribe_client.service_account"
 
 
 _MAI_SECRETS = Secrets(
@@ -43,30 +53,12 @@ _MAI_SECRETS = Secrets(
     vertex_project="",
 )
 
-
-def _stalling_job(session_id: str) -> TranscriptionJob:
-    """送信が止まって手動再試行待ちになるジョブ (エンジンは偽物)。"""
-    engine = MagicMock(spec=SttEnginePort)
-    engine.stop = AsyncMock()
-    engine.is_stalled = True
-    engine.capabilities = SttCapabilities(streaming=False, post_processing=True)
-    return TranscriptionJob(
-        session=RecordingSession(
-            id=session_id, segments=[], started_at=datetime.now(tz=UTC)
-        ),
-        stt_client=engine,
-        event_queue=asyncio.Queue(),
-        timed_out=False,
-    )
-
-
-async def _wait_for_event(
-    sub: asyncio.Queue[dict[str, str]], event: str
-) -> dict[str, str]:
-    while True:
-        message = await asyncio.wait_for(sub.get(), timeout=1)
-        if message["event"] == event:
-            return message
+_BOTH_SECRETS = Secrets(
+    mai_api_key="test-key",
+    mai_endpoint="https://mai.example/",
+    vertex_sa_info={"type": "service_account"},
+    vertex_project="my-project",
+)
 
 
 def _extract_multipart_definition(body: bytes) -> dict[str, Any]:
@@ -77,6 +69,72 @@ def _extract_multipart_definition(body: bytes) -> dict[str, Any]:
     return parsed
 
 
+def _wav() -> bytes:
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(SPOKEN_PCM)
+    return bio.getvalue()
+
+
+async def _wait_for_event(
+    sub: asyncio.Queue[dict[str, str]], event: str
+) -> dict[str, Any]:
+    while True:
+        message = await asyncio.wait_for(sub.get(), timeout=5)
+        if message["event"] == event:
+            data: dict[str, Any] = json.loads(message["data"])
+            return data
+
+
+@pytest.fixture
+def gemini_generate() -> Iterator[MagicMock]:
+    """Gemini への送信 (`generate_content`) を偽物にし、届いた呼び出しを返す。"""
+    with patch(_GEMINI_CLIENT) as client_cls, patch(_GEMINI_SA):
+        generate = client_cls.return_value.models.generate_content
+        generate.return_value.text = "ジェミニ"
+        yield generate
+
+
+class _Recording:
+    """偽のマイク・VAD で、コンテナが組み立てた録音サービスを動かす。"""
+
+    def __init__(self, secrets: Secrets) -> None:
+        self.container = Container()
+        self.container.secrets.override(providers.Object(secrets))
+        self.container.audio_capture.override(providers.Object(OneShotAudioCapture()))
+        self.container.vad_factory.override(providers.Object(SpeakingVad))
+        self.settings = self.container.settings_repository()
+        self.service: RecordingSessionService = (
+            self.container.recording_session_service()
+        )
+        self.recorder = self.container.segment_recorder()
+        self.recorder.start()
+        self.sub = self.container.broadcaster().subscribe()
+
+    def use(self, **stt: Any) -> None:
+        self.settings.update(DynamicSettings(stt=SttSettings(**stt)))
+
+    async def start(self) -> str:
+        await self.service.start_session()
+        status = await _wait_for_event(self.sub, "status")
+        session_id: str = status["session_id"]
+        return session_id
+
+    async def wait_end(self) -> dict[str, Any]:
+        return await _wait_for_event(self.sub, "session_end")
+
+    def finalized_text(self, session_id: str) -> str | None:
+        finalized = self.container.pending_session_store().pop(session_id)
+        return None if finalized is None else finalized.full_text
+
+    async def close(self) -> None:
+        await self.service.shutdown(timeout=1)
+        await self.recorder.stop()
+
+
 class TestContainer:
     def test_assembles_recording_session_service(self) -> None:
         container = Container()
@@ -84,13 +142,6 @@ class TestContainer:
         service = container.recording_session_service()
 
         assert isinstance(service, RecordingSessionService)
-
-    def test_assembles_audio_pipeline_coordinator(self) -> None:
-        container = Container()
-
-        coordinator = container.audio_pipeline_coordinator()
-
-        assert isinstance(coordinator, AudioPipelineCoordinator)
 
     def test_assembles_finalize_session_use_case(self) -> None:
         container = Container()
@@ -129,67 +180,35 @@ class TestContainer:
 
         assert container.proofreader() is None
 
-    def test_stt_engine_factory_creates_new_instance_each_call(self) -> None:
-        """delegationで取得したFactoryを呼ぶたびに新規インスタンスを生成する。
-
-        セッションごとに独立したイベントキューを渡せるよう、
-        stt_event_queue は呼び出し時の引数として渡す。
-        """
-        container = Container()
-        container.secrets.override(providers.Object(_MAI_SECRETS))
-        factory = container.stt_engine_factory()
-
-        first = factory(asyncio.Queue())
-        second = factory(asyncio.Queue())
-
-        assert first is not second
-
     def test_missing_credentials_for_selected_engine_raise_clear_error(self) -> None:
-        """資格情報が無いエンジンを選んだ場合、セッション開始時に原因が分かる。"""
+        """資格情報が無いエンジンを選んだ場合、設定の写しを作る時点で原因が分かる。"""
         container = Container()
         container.secrets.override(providers.Object(_MAI_SECRETS))
         container.settings_repository().update(
             DynamicSettings(stt=SttSettings(engine="gemini"))
         )
-        factory = container.stt_engine_factory()
+        config_fn = container.transcriber_config_fn()
 
         with pytest.raises(ValueError, match="Vertex AI"):
-            factory(asyncio.Queue())
+            config_fn()
 
-    def test_engine_selection_is_read_at_each_session(self) -> None:
-        """`stt.engine` を切り替えると、次の生成から別エンジンの送信先になる。
+    def test_engine_selection_is_read_at_each_call(self) -> None:
+        """`stt.engine` を切り替えると、次の写しから別エンジンの送信先になる。
 
         内部属性ではなく、`genai.Client` に渡る Vertex の project / location で
         配線を確認する。
         """
         container = Container()
-        container.secrets.override(
-            providers.Object(
-                Secrets(
-                    mai_api_key="k",
-                    mai_endpoint="https://mai.example/",
-                    vertex_sa_info={"type": "service_account"},
-                    vertex_project="my-project",
-                )
-            )
-        )
-        repo = container.settings_repository()
-        factory = container.stt_engine_factory()
-        repo.update(
+        container.secrets.override(providers.Object(_BOTH_SECRETS))
+        config_fn = container.transcriber_config_fn()
+        container.settings_repository().update(
             DynamicSettings(
                 stt=SttSettings(engine="gemini", gemini=GeminiSettings(location="eu"))
             )
         )
 
-        with (
-            patch(
-                "dictation.infrastructure.stt.gemini_transcribe_client.genai.Client"
-            ) as client_cls,
-            patch(
-                "dictation.infrastructure.stt.gemini_transcribe_client.service_account"
-            ),
-        ):
-            factory(asyncio.Queue())
+        with patch(_GEMINI_CLIENT) as client_cls, patch(_GEMINI_SA):
+            config_fn()
 
         kwargs = client_cls.call_args.kwargs
         assert kwargs["project"] == "my-project"
@@ -212,26 +231,16 @@ class TestSettingsRepositoryWiring:
 
         assert (settings.history_dir / "settings.jsonc").exists()
 
-    async def test_stt_engine_factory_wires_settings_into_request(self) -> None:
-        """動的設定が、エンジン生成時に実際のリクエスト内容へ配線される。
+    def test_transcriber_config_wires_settings_into_request(self) -> None:
+        """動的設定が、写しを作った時点で実際のリクエスト内容へ配線される。
 
-        DI 配線時ではなくエンジン生成時に読むこと (設定画面の変更が次の
-        セッションから反映されること) と、設定の項目名の取り違えがないことを、
+        DI 配線時ではなく写しの作成時に読むこと (設定画面の変更が次の
+        録音から反映されること) と、設定の項目名の取り違えがないことを、
         実際に送信される HTTP リクエストの内容で確認する。
         """
         container = Container()
-        container.secrets.override(
-            providers.Object(
-                Secrets(
-                    mai_api_key="test-key",
-                    mai_endpoint="https://mai.example/",
-                    vertex_sa_info={},
-                    vertex_project="",
-                )
-            )
-        )
-        factory = container.stt_engine_factory()
-
+        container.secrets.override(providers.Object(_MAI_SECRETS))
+        config_fn = container.transcriber_config_fn()
         container.settings_repository().update(
             DynamicSettings(
                 stt=SttSettings(
@@ -239,18 +248,16 @@ class TestSettingsRepositoryWiring:
                 )
             )
         )
-        engine = factory(asyncio.Queue())
+
+        config = config_fn()
         with responses.RequestsMock() as rsps:
             rsps.add(
                 responses.POST,
-                re.compile(r".*/speechtotext/transcriptions:transcribe.*"),
+                _MAI_URL,
                 status=200,
                 json={"combinedPhrases": [{"text": "x"}]},
             )
-            await engine.start()
-            engine.feed_audio(b"\x00\x00" * 1600)
-            await engine.flush(trim_before_sample=None, final=True)
-            await engine.stop()
+            config.client.transcribe(_wav())
             body = rsps.calls[0].request.body
 
         assert isinstance(body, bytes)
@@ -261,42 +268,23 @@ class TestSettingsRepositoryWiring:
             "transcribeStyle": "verbatim"
         }
 
-    async def test_stt_retry_setting_limits_resend_count(self) -> None:
-        """`stt.retry.max_retries` が、実際に送られる再送の回数に効く。
-
-        既定 (3回) と区別できる値にして、偽サーバーに届いたリクエスト数で
-        確認する。502 は SDK 自身は POST を再送しないため、届く回数は
-        ライブラリの自動リトライだけで決まる。
-        """
+    def test_transcriber_config_carries_timeout_and_retry(self) -> None:
+        """選択中エンジンのタイムアウトとリトライ設定が、同じ時点の設定から写される。"""
         container = Container()
         container.secrets.override(providers.Object(_MAI_SECRETS))
         container.settings_repository().update(
-            DynamicSettings(stt=SttSettings(retry=SttRetryPolicy(max_retries=1)))
-        )
-        engine = container.stt_engine_factory()(asyncio.Queue())
-        with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-            rsps.add(
-                responses.POST,
-                re.compile(r".*/speechtotext/transcriptions:transcribe.*"),
-                status=502,
+            DynamicSettings(
+                stt=SttSettings(
+                    mai=MaiSettings(timeout_sec=12),
+                    retry=SttRetryPolicy(max_retries=1, segment_deadline_sec=30),
+                )
             )
-            await engine.start()
-            engine.feed_audio(b"\x00\x00" * 1600)
-            await engine.flush(trim_before_sample=None, final=True)
-            await engine.stop()
-            call_count = len(rsps.calls)
+        )
 
-        assert call_count == 2
-        assert engine.is_stalled
+        config = container.transcriber_config_fn()()
 
-    def test_recording_session_service_receives_repository(self) -> None:
-        container = Container()
-        repo = container.settings_repository()
-        service = container.recording_session_service()
-
-        repo.update(DynamicSettings(max_session_duration_sec=42.0))
-
-        assert service._max_session_duration_sec_fn() == 42.0
+        assert config.timeout_sec == 12
+        assert config.retry == SttRetryPolicy(max_retries=1, segment_deadline_sec=30)
 
     def test_proofread_use_case_receives_repository(self) -> None:
         container = Container()
@@ -304,19 +292,6 @@ class TestSettingsRepositoryWiring:
         use_case = container.proofread_text_use_case()
 
         assert use_case._settings_repository is container.settings_repository()
-
-    def test_segment_silence_sec_is_read_at_call_time(self) -> None:
-        """コーディネータは Singleton なので、閾値は callable 経由で都度読む。
-
-        値を直接束縛すると起動時の値に固定され、設定変更が反映されない。
-        """
-        container = Container()
-        repo = container.settings_repository()
-        coordinator = container.audio_pipeline_coordinator()
-
-        repo.update(DynamicSettings(segment_silence_sec=1.5))
-
-        assert coordinator._segment_silence_sec_fn() == 1.5
 
 
 class TestDynamicSettingsFn:
@@ -329,25 +304,97 @@ class TestDynamicSettingsFn:
         assert fn() == 0.9
 
 
-class TestTranscriptionJobRunnerWiring:
-    async def test_stalled_session_is_retained_for_herdr_slot_count(self) -> None:
-        """止まったカードを手動再試行できる件数が `herdr_slot_count` で決まる。
+class TestRecordingSessionServiceWiring:
+    """コンテナが組み立てた録音サービスを、偽のマイク・VAD・偽サーバーで動かす。
 
-        ランナーの内部属性ではなく、保持件数から外れたときに配信される
-        `retry_expired` と、`retry` の受付可否で確認する。
+    どのエンジンに送られたかは、偽サーバー (MAI) と偽の Gemini クライアントに
+    届いた呼び出しと、履歴に残る認識結果 (区間の記録係経由) で確かめる。
+    """
+
+    async def test_engine_switch_applies_only_to_new_cards(
+        self, gemini_generate: MagicMock
+    ) -> None:
+        """録音中にエンジンを切り替えても、そのカードは元のエンジンで送る。
+
+        次の録音のカードから新しいエンジンになる。
         """
-        container = Container()
-        container.settings_repository().update(DynamicSettings(herdr_slot_count=1))
-        runner = container.transcription_job_runner()
-        sub = container.broadcaster().subscribe()
+        rec = _Recording(_BOTH_SECRETS)
+        rec.use(engine="mai")
+        with responses.RequestsMock() as rsps:
+            rsps.add(
+                responses.POST,
+                _MAI_URL,
+                json={"combinedPhrases": [{"text": "マイ"}]},
+            )
+            first = await rec.start()
+            rec.use(engine="gemini")
+            await rec.service.stop_session()
+            await rec.wait_end()
+            second = await rec.start()
+            await rec.service.stop_session()
+            await rec.wait_end()
+            mai_calls = len(rsps.calls)
+        await rec.close()
 
-        await runner.submit(_stalling_job("first"))
-        await _wait_for_event(sub, "session_end")
-        await runner.submit(_stalling_job("second"))
-        await _wait_for_event(sub, "retry_expired")
+        assert mai_calls == 1
+        assert gemini_generate.call_count == 1
+        assert rec.finalized_text(first) == "マイ"
+        assert rec.finalized_text(second) == "ジェミニ"
 
-        assert runner.retry("first") is False
-        await runner.shutdown(timeout=1)
+    async def test_retry_uses_engine_selected_at_press_time(
+        self, gemini_generate: MagicMock
+    ) -> None:
+        """MAI で止まったカードを Gemini に切り替えて再試行すると Gemini で確定する。"""
+        rec = _Recording(_BOTH_SECRETS)
+        rec.use(engine="mai", retry=SttRetryPolicy(max_retries=0))
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.POST, _MAI_URL, status=502)
+            session_id = await rec.start()
+            await rec.service.stop_session()
+            stalled = await rec.wait_end()
+            rec.use(engine="gemini")
+            accepted = await rec.service.retry_session(session_id)
+            done = await rec.wait_end()
+            mai_calls = len(rsps.calls)
+        await rec.close()
+
+        assert stalled["stalled"] is True
+        assert accepted is True
+        assert done == {
+            "session_id": session_id,
+            "stalled": False,
+            "retried_manually": True,
+        }
+        assert mai_calls == 1
+        assert gemini_generate.call_count == 1
+        assert rec.finalized_text(session_id) == "ジェミニ"
+
+    async def test_stalled_audio_is_retained_for_retention_count(self) -> None:
+        """止まった音声を再試行できる枚数は `stalled_audio_retention_count` で決まる。
+
+        画面の表示ブロック数 (`herdr_slot_count`) とは別の設定であることも確かめる。
+        """
+        rec = _Recording(_MAI_SECRETS)
+        rec.settings.update(
+            DynamicSettings(
+                herdr_slot_count=4,
+                stalled_audio_retention_count=1,
+                stt=SttSettings(retry=SttRetryPolicy(max_retries=0)),
+            )
+        )
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+            rsps.add(responses.POST, _MAI_URL, status=502)
+            first = await rec.start()
+            await rec.service.stop_session()
+            await rec.wait_end()
+            await rec.start()
+            await rec.service.stop_session()
+            expired = await _wait_for_event(rec.sub, "retry_expired")
+        accepted = await rec.service.retry_session(first)
+        await rec.close()
+
+        assert expired == {"session_id": first}
+        assert accepted is False
 
     def test_dictation_finalization_adapter_shares_pending_session_store(
         self,

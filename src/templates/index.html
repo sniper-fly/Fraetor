@@ -793,6 +793,8 @@ const SETTINGS_FIELDS = [
   { key: 'sse_keepalive_sec', label: 'SSEキープアライブ間隔', unit: '秒', step: '1' },
   { key: 'sound_volume', label: '効果音の音量', unit: '0〜1', step: '0.05' },
   { key: 'herdr_slot_count', label: 'Herdr表示ブロック数', unit: '件', step: '1' },
+  { key: 'stalled_audio_retention_count', label: '止まった音声の保持数', unit: '件', step: '1',
+    note: '画面の表示ブロック数とは別。止まったカードの音声を、再試行のために何枚まで残すか' },
 ];
 
 // --- STT 設定 (エンジンごと) ---
@@ -979,7 +981,8 @@ async function loadSettings() {
     <div id="stt-engine-fields" class="space-y-2"></div>
     ${sttRetryFieldsHtml(fieldInputClass)}`;
   container.innerHTML = SETTINGS_FIELDS.map(f => `
-    <div class="flex items-center justify-between bg-gray-800 rounded p-3">
+    <div class="bg-gray-800 rounded p-3">
+    <div class="flex items-center justify-between">
       <label for="setting-${f.key}" class="text-sm">${escapeHtml(f.label)}</label>
       <div class="flex items-center gap-2">
         ${f.options
@@ -992,6 +995,8 @@ async function loadSettings() {
               class="${fieldInputClass}">`}
         <span class="text-xs text-gray-400 w-10">${escapeHtml(f.unit)}</span>
       </div>
+    </div>
+    ${f.note ? `<p class="text-xs text-gray-400 mt-1">${escapeHtml(f.note)}</p>` : ''}
     </div>`).join('') + soundSection + sttSection;
   renderedSttEngine = null;
   renderSttFields();

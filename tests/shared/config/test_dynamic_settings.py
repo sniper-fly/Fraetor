@@ -24,6 +24,7 @@ class TestDefaults:
         assert settings.proofread_timeout_sec == 15
         assert settings.shutdown_delay_sec == 0.5
         assert settings.sse_keepalive_sec == 15
+        assert settings.stalled_audio_retention_count == 5
 
 
 class TestSilenceThresholdValidation:
@@ -46,6 +47,16 @@ class TestRangeValidation:
     def test_rejects_vad_threshold_outside_zero_to_one(self, threshold: float) -> None:
         with pytest.raises(ValidationError, match="vad_threshold"):
             DynamicSettings(vad_threshold=threshold)
+
+    def test_accepts_zero_stalled_audio_retention_count(self) -> None:
+        """0 件 (止まった音声を残さない) は有効な設定として受け付ける。"""
+        settings = DynamicSettings(stalled_audio_retention_count=0)
+
+        assert settings.stalled_audio_retention_count == 0
+
+    def test_rejects_negative_stalled_audio_retention_count(self) -> None:
+        with pytest.raises(ValidationError, match="stalled_audio_retention_count"):
+            DynamicSettings(stalled_audio_retention_count=-1)
 
     def test_rejects_non_positive_durations(self) -> None:
         with pytest.raises(ValidationError, match="segment_silence_sec"):

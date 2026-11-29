@@ -1,25 +1,48 @@
 from __future__ import annotations
 
-import asyncio
-from datetime import UTC, datetime
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
-from dictation import MaiSettings, SSEBroadcaster
-from dictation.application.app_state import AppState
-from dictation.application.segment_accumulator import SegmentAccumulator
-from dictation.application.transcription_job_runner import TranscriptionJobRunner
-from dictation.domain.models import RecordingSession, TranscriptionJob
-from dictation.domain.ports import SttCapabilities, SttEnginePort
+from dictation import (
+    AppState,
+    MaiSettings,
+    RecordingSessionService,
+    SSEBroadcaster,
+    SttClientPort,
+    SttRetryPolicy,
+    TranscriberConfig,
+)
 
 from src.presentation.routes.shutdown_routes import shutdown as shutdown_handler
 from src.shared.config.dynamic_settings import DynamicSettings, SttSettings
-from tests.fakes import InMemorySettingsRepository, NoOpSessionFinalizationHook
+from tests.fakes import (
+    InMemorySettingsRepository,
+    NoOpSessionFinalizationHook,
+    OneShotAudioCapture,
+    SpeakingVad,
+)
 
 if TYPE_CHECKING:
+    from dictation.domain.events import SttErrorKind
     from starlette.testclient import TestClient
 
     from src.shared.config.ports import SettingsRepositoryPort
+
+
+class _SlowClient(SttClientPort):
+    """少し待ってから文字を返す STT クライアント (shutdown 時に送信中にする)。"""
+
+    @property
+    def engine_name(self) -> str:
+        return "slow"
+
+    def transcribe(self, wav: bytes) -> str:
+        time.sleep(0.1)
+        return "遅い"
+
+    def classify_error(self, exc: BaseException) -> tuple[SttErrorKind, int | None]:
+        return "other", None
 
 
 class TestShutdown:
@@ -30,27 +53,23 @@ class TestShutdown:
 
         assert response.json() == {"ok": True}
 
-    def test_shutdown_stops_recording_if_active(self, client: TestClient) -> None:
+    def test_shutdown_waits_for_cards_with_stt_timeout_margin(
+        self, client: TestClient
+    ) -> None:
+        """録音の終了とカードの確定待ちを録音サービスに任せる。
+
+        待つ上限は STT のタイムアウト+5秒。
+        """
         client.app.state.shutdowner = MagicMock()  # type: ignore[attr-defined]
         mock_service = AsyncMock()
         client.app.state.recording_session_service = mock_service  # type: ignore[attr-defined]
-        app_state: AppState = client.app.state.app_state  # type: ignore[attr-defined]
-        app_state.recording = True
+        repo: SettingsRepositoryPort = client.app.state.settings_repository  # type: ignore[attr-defined]
+        repo.update(DynamicSettings(stt=SttSettings(mai=MaiSettings(timeout_sec=7))))
 
         response = client.post("/api/shutdown")
 
         assert response.status_code == 200
-        mock_service.stop_session.assert_called_once()
-
-    def test_shutdown_skips_stop_when_not_recording(self, client: TestClient) -> None:
-        client.app.state.shutdowner = MagicMock()  # type: ignore[attr-defined]
-        mock_service = AsyncMock()
-        client.app.state.recording_session_service = mock_service  # type: ignore[attr-defined]
-
-        response = client.post("/api/shutdown")
-
-        assert response.status_code == 200
-        mock_service.stop_session.assert_not_called()
+        mock_service.shutdown.assert_called_once_with(timeout=12)
 
     def test_shutdown_schedules_process_exit(self, client: TestClient) -> None:
         mock_shutdowner = MagicMock()
@@ -73,52 +92,40 @@ class TestShutdown:
         mock_shutdowner.schedule.assert_called_once_with(2.5)
 
 
-class TestShutdownWaitsForTranscriptionJobs:
-    async def test_session_end_broadcasts_before_shutdown_when_job_pending(
+class TestShutdownWaitsForCards:
+    async def test_session_end_broadcasts_before_shutdown_when_card_pending(
         self,
     ) -> None:
-        """処理中のジョブがある状態でshutdownしても、
+        """送信中のカードがある状態でshutdownしても、
         session_end (履歴保存の前提) がshutdownより先に配信される。
 
         TestClientは別スレッド/別イベントループでアプリを実行するため、
-        ジョブのタスクとテストのイベントループが異なるとクロスループエラーに
-        なる。ここでは同一イベントループ上で AppState/TranscriptionJobRunner を
-        直接組み立て、ハンドラを直接呼ぶ。
+        カードのタスクとテストのイベントループが異なるとクロスループエラーに
+        なる。ここでは同一イベントループ上で録音サービスを直接組み立て、
+        ハンドラを直接呼ぶ。
         """
         broadcaster = SSEBroadcaster()
         app_state = AppState(broadcaster=broadcaster)
-        accumulator = SegmentAccumulator(broadcaster)
-        transcription_job_runner = TranscriptionJobRunner(
-            app_state,
-            accumulator,
-            NoOpSessionFinalizationHook(),
-            retained_sessions_fn=lambda: 4,
+        service = RecordingSessionService(
+            app_state=app_state,
+            audio_capture=OneShotAudioCapture(),
+            vad_factory=SpeakingVad,
+            broadcaster=broadcaster,
+            finalization_hook=NoOpSessionFinalizationHook(),
+            transcriber_config_fn=lambda: TranscriberConfig(
+                client=_SlowClient(), timeout_sec=5, retry=SttRetryPolicy()
+            ),
+            retained_count_fn=lambda: 5,
+            segment_silence_sec_fn=lambda: 3.0,
+            max_session_duration_sec_fn=lambda: 600,
+            silence_timeout_sec_fn=lambda: 120,
         )
         sub = broadcaster.subscribe()
-
-        mock_stt = MagicMock(spec=SttEnginePort)
-
-        async def slow_stop() -> None:
-            await asyncio.sleep(0.1)
-
-        mock_stt.stop = slow_stop
-        mock_stt.is_stalled = False
-        mock_stt.capabilities = SttCapabilities(streaming=False, post_processing=True)
-        session = RecordingSession(
-            id="pending-session", segments=[], started_at=datetime.now(tz=UTC)
-        )
-        job = TranscriptionJob(
-            session=session,
-            stt_client=mock_stt,
-            event_queue=asyncio.Queue(),
-            timed_out=False,
-        )
-        await transcription_job_runner.submit(job)
+        await service.start_session()
 
         request = MagicMock()
         request.app.state.app_state = app_state
-        request.app.state.recording_session_service = AsyncMock()
-        request.app.state.transcription_job_runner = transcription_job_runner
+        request.app.state.recording_session_service = service
         request.app.state.shutdowner = MagicMock()
         request.app.state.settings_repository = InMemorySettingsRepository(
             DynamicSettings(stt=SttSettings(mai=MaiSettings(timeout_sec=1)))
@@ -134,5 +141,3 @@ class TestShutdownWaitsForTranscriptionJobs:
         assert "session_end" in events
         assert "shutdown" in events
         assert events.index("session_end") < events.index("shutdown")
-
-        await transcription_job_runner.shutdown(timeout=1)

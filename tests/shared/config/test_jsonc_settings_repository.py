@@ -145,6 +145,20 @@ class TestLoadOrCreate:
         assert settings.notify_empty_result is True
         assert caplog.text == ""
 
+    def test_file_saved_before_retention_count_reads_default(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """止まった音声の保持数の追加前に保存された設定ファイルも、既定値で補って読める。"""
+        path = tmp_path / "settings.jsonc"
+        path.write_text('{"herdr_slot_count": 2}', encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING):
+            settings = JsoncSettingsRepository(path).get()
+
+        assert settings.herdr_slot_count == 2
+        assert settings.stalled_audio_retention_count == 5
+        assert caplog.text == ""
+
     def test_cross_field_violation_resets_only_related_fields(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
