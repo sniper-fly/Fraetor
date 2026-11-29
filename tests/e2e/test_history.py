@@ -80,7 +80,11 @@ class TestOverlappingSessions:
         self, fraetor_audio_server_handle: AudioServerHandle
     ) -> None:
         """録音A停止直後(文字起こし未完了)に、異なる発話内容の録音Bを開始しても、
-        両セッションのrecognized結果が個別に混ざらず履歴に保存される。"""
+        両セッションのrecognized結果が個別に混ざらず履歴に保存される。
+
+        履歴の segments は区間の記録係 (`SegmentRecorder`) が `recognized` から
+        組み立てるため、各セッション自身の `recognized` と区間ごとに一致すること
+        も確かめる。"""
         base_url = fraetor_audio_server_handle.start("01_normal_speech.wav")
         session_events: dict[str, list[dict[str, str]]] = {}
         session_ids: list[str] = []
@@ -101,7 +105,7 @@ class TestOverlappingSessions:
                         if len(session_ids) == 2:
                             return
 
-            # A: トグルON→OFF (TranscriptionJobRunnerで文字起こし中のまま)
+            # A: トグルON→OFF (Aのカードは文字起こし中のまま)
             await client.post("/api/toggle-recording")
             await asyncio.sleep(2)  # FileAudioCaptureが音声データを読み込む時間を確保
             await client.post("/api/toggle-recording")
@@ -119,12 +123,14 @@ class TestOverlappingSessions:
         # 各session_idごとに、そのセッション自身のrecognizedイベントだけから
         # 「正解の全文」を組み立てる (厳密な発話内容には依存しない)
         expected_full_texts: dict[str, str] = {}
+        expected_segments: dict[str, list[str]] = {}
         for sid, events in session_events.items():
-            texts = [
-                json.loads(e["data"])["text"]
-                for e in events
-                if e["event"] == "recognized"
-            ]
+            recognized = sorted(
+                (json.loads(e["data"]) for e in events if e["event"] == "recognized"),
+                key=lambda data: data["chunk_index"],
+            )
+            texts = [data["text"] for data in recognized]
+            expected_segments[sid] = texts
             expected_full_texts[sid] = "".join(texts)
             print(f"\n[session_id={sid}] 認識結果: {' / '.join(texts) or '(空)'}")
 
@@ -139,7 +145,14 @@ class TestOverlappingSessions:
         sessions = response.json()
         assert len(sessions) == 2
         saved_by_id = {s["id"]: s["text"] for s in sessions}
+        segments_by_id = {
+            s["id"]: [seg["text"] for seg in s["segments"]] for s in sessions
+        }
         for sid in session_ids:
+            assert segments_by_id[sid] == expected_segments[sid], (
+                f"session_id={sid} の履歴の segments が、そのセッション自身の"
+                "recognized と区間ごとに一致しない"
+            )
             assert saved_by_id[sid] == expected_full_texts[sid], (
                 f"session_id={sid} の保存内容が、そのセッション自身のrecognized結果と"
                 "一致しない (他セッションの内容が混入している可能性)"

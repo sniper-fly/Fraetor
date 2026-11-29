@@ -29,7 +29,7 @@ router = APIRouter()
 async def proofread_text(request: Request) -> dict[str, object]:
     body = ProofreadRequest.model_validate(await request.json())
     use_case: ProofreadTextUseCase = request.app.state.proofread_text_use_case
-    text, proofread = await use_case.execute(body.text)
+    text, proofread = await use_case.execute(body.text, timeout_sec=body.timeout_sec)
     return {"text": text, "proofread": proofread}
 
 

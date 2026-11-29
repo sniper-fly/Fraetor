@@ -13,9 +13,6 @@ if TYPE_CHECKING:
     from dictation.application.recording_session_service import (
         RecordingSessionService,
     )
-    from dictation.application.transcription_job_runner import (
-        TranscriptionJobRunner,
-    )
 
     from src.shared.config.ports import SettingsRepositoryPort
 
@@ -64,13 +61,29 @@ async def toggle_recording(request: Request) -> dict[str, bool]:
 
 @router.post("/api/sessions/{session_id}/retry")
 async def retry_session(session_id: str, request: Request) -> dict[str, bool]:
-    """止まったカードを、止まった区間から送り直す。
+    """止まったカードを、押した時点の設定 (エンジン等) で残りの区間から送り直す。
 
     受け付けたかどうかだけを返す。状態の切り替え (文字起こし中・確定・再び
-    失敗) は SSE で配信される。保持期限切れ・実行中・未知のセッションは
+    失敗) は SSE で配信される。止まっていない・保持期限切れ・未知のセッション、
+    押した時点の設定でエンジンを作れない (資格情報が無い等) ときは
     受け付けない (`accepted=false`)。
     """
-    transcription_job_runner: TranscriptionJobRunner = (
-        request.app.state.transcription_job_runner
+    recording_session_service: RecordingSessionService = (
+        request.app.state.recording_session_service
     )
-    return {"accepted": transcription_job_runner.retry(session_id)}
+    return {"accepted": await recording_session_service.retry_session(session_id)}
+
+
+@router.post("/api/sessions/{session_id}/cancel")
+async def cancel_session(session_id: str, request: Request) -> dict[str, bool]:
+    """録音中・送信中のカードを中止する (応答待ちの通信は待たずに見捨てる)。
+
+    受け付けたかどうかだけを返す。中止したカードは止まったカードになり、
+    `transcription_stalled {error_kind: "cancelled"}` と `session_end` が SSE で
+    配信される。送り終えたカード・止まったカード・未知のセッションは
+    受け付けない (`accepted=false`)。
+    """
+    recording_session_service: RecordingSessionService = (
+        request.app.state.recording_session_service
+    )
+    return {"accepted": await recording_session_service.cancel_session(session_id)}

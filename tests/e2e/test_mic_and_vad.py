@@ -139,8 +139,8 @@ class TestFileAudioAndVad:
         )
         session_ids = {r["session_id"] for r in recognized}
         assert len(session_ids) == 1, "全recognizedは同一セッションに属するはず"
-        assert [r["segment_id"] for r in recognized] == list(range(len(recognized))), (
-            "segment_idは到着順に0から連番のはず"
+        assert [r["chunk_index"] for r in recognized] == list(range(len(recognized))), (
+            "chunk_indexは到着順に0から連番のはず"
         )
         _print_recognized("02_multiple_utterances.wav", events)
 

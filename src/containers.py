@@ -8,13 +8,10 @@ from dependency_injector import containers, providers
 from dictation import (
     STT_ENGINE_SPECS,
     AppState,
-    AudioPipelineCoordinator,
     RecordingSessionService,
-    SegmentAccumulator,
     SSEBroadcaster,
     SttCredentials,
-    SttEventRelay,
-    TranscriptionJobRunner,
+    TranscriberConfig,
     create_audio_capture,
     create_vad,
 )
@@ -44,6 +41,7 @@ from src.transcript_history.application.finalize_session_use_case import (
 from src.transcript_history.application.pending_session_store import (
     PendingSessionStore,
 )
+from src.transcript_history.application.segment_recorder import SegmentRecorder
 from src.transcript_history.infrastructure.jsonl_history_repository import (
     JsonlHistoryRepository,
 )
@@ -52,10 +50,8 @@ from src.transcript_history.infrastructure.pyperclip_clipboard import (
 )
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Callable
 
-    from dictation import SttEnginePort, SttEvent, SttLatencyHookPort
     from dictation.domain.ports import AudioCapturePort
 
     from src.shared.config.ports import SettingsRepositoryPort
@@ -89,39 +85,28 @@ def _settings_file_path(history_dir: Path) -> Path:
     return history_dir / "settings.jsonc"
 
 
-def _segment_silence_sec_fn(
-    settings_repository: SettingsRepositoryPort,
-) -> Callable[[], float]:
-    """無音区切り閾値を都度読む callable を返す。
-
-    `AudioPipelineCoordinator` は Singleton なので、値を直接渡すと起動時の
-    値に固定されてしまう。セッション開始時に評価される callable を渡すことで
-    「次のセッションから反映」を成立させる。
-    """
-    return lambda: settings_repository.get().segment_silence_sec
-
-
 def _dynamic_float_fn(
     settings_repository: SettingsRepositoryPort, attr: str
 ) -> Callable[[], float]:
     """`DynamicSettings` の指定属性 (float) を都度読む callable を返す。
 
-    `_segment_silence_sec_fn` と同じ「呼び出し時に評価する」パターンの
-    汎用版。dictation ライブラリがFraetor固有の `DynamicSettings` を
-    知らずに済むよう、`Callable[[], float]` に変換してから渡す。
+    録音サービスは Singleton なので、値を直接渡すと起動時の値に固定されて
+    しまう。呼び出し時 (録音開始時) に評価される callable を渡すことで
+    「次のセッションから反映」を成立させる。dictation ライブラリが
+    Fraetor固有の `DynamicSettings` を知らずに済むよう、
+    `Callable[[], float]` に変換してから渡す。
     """
     return lambda: getattr(settings_repository.get(), attr)
 
 
-def _herdr_slot_count_fn(
+def _retained_count_fn(
     settings_repository: SettingsRepositoryPort,
 ) -> Callable[[], int]:
-    """失敗したカードの音声を保持する件数として、Herdr のスロット数を都度読む。
+    """止まったカードの音声を再試行のために残す枚数を都度読む。
 
-    画面に並ぶ直近のカード (= Herdr のスロット数) のうち、失敗したものだけを
-    手動再試行できるようにする。
+    画面の表示ブロック数 (`herdr_slot_count`) とは別の設定にする。
     """
-    return lambda: settings_repository.get().herdr_slot_count
+    return lambda: settings_repository.get().stalled_audio_retention_count
 
 
 def _stt_credentials(secrets: Secrets) -> SttCredentials:
@@ -141,29 +126,31 @@ def _stt_settings_schemas() -> dict[str, dict[str, Any]]:
     }
 
 
-def _stt_engine_factory(
+def _transcriber_config_fn(
     *,
     settings_repository: SettingsRepositoryPort,
     credentials: SttCredentials,
     sample_rate: int,
-    latency_hook: SttLatencyHookPort,
-) -> Callable[[asyncio.Queue[SttEvent]], SttEnginePort]:
-    """セッション開始ごとに、その時点で選択中のエンジンを生成する関数を返す。
+) -> Callable[[], TranscriberConfig]:
+    """呼ばれた時点の STT 設定から、文字起こし係に渡す設定の写しを作る関数を返す。
 
-    エンジン名と設定はどちらも呼び出し時に読む。設定画面で切り替えた内容は
-    次のセッションから反映される。
+    ライブラリはカード作成時 (録音開始時) と手動再試行時に1回ずつ呼ぶ。
+    エンジンの選択・エンジンごとの設定・タイムアウト・リトライを同じ時点の
+    設定から読むため、設定画面で切り替えた内容は次の録音 (または次の
+    再試行) から効き、送信中のカードには効かない。資格情報が無いエンジンを
+    選んでいると `ValueError` になり、録音開始なら `error`、再試行なら
+    受け付けない扱いになる。
     """
 
-    def create(stt_event_queue: asyncio.Queue[SttEvent]) -> SttEnginePort:
-        stt_settings = settings_repository.get().stt
-        engine = stt_settings.engine
-        return STT_ENGINE_SPECS[engine].create(
-            stt_event_queue,
-            credentials=credentials,
+    def create() -> TranscriberConfig:
+        stt = settings_repository.get().stt
+        client = STT_ENGINE_SPECS[stt.engine].create(
+            credentials,
             sample_rate=sample_rate,
-            settings_fn=lambda: getattr(settings_repository.get().stt, engine),
-            retry_policy_fn=lambda: settings_repository.get().stt.retry,
-            latency_hook=latency_hook,
+            settings=getattr(stt, stt.engine),
+        )
+        return TranscriberConfig(
+            client=client, timeout_sec=stt.timeout_sec, retry=stt.retry
         )
 
     return create
@@ -240,12 +227,11 @@ class Container(containers.DeclarativeContainer):
         SummarizeLatencyUseCase, repository=stt_latency_repository
     )
 
-    stt_engine_factory = providers.Callable(
-        _stt_engine_factory,
+    transcriber_config_fn = providers.Callable(
+        _transcriber_config_fn,
         settings_repository=settings_repository,
         credentials=stt_credentials,
         sample_rate=settings.provided.stt_sample_rate,
-        latency_hook=stt_latency_recorder,
     )
 
     vad_factory = providers.Factory(
@@ -256,53 +242,36 @@ class Container(containers.DeclarativeContainer):
         ),
     ).provider
 
-    audio_pipeline_coordinator = providers.Singleton(
-        AudioPipelineCoordinator,
-        audio_capture=audio_capture,
-        stt_engine_factory=stt_engine_factory,
-        vad_factory=vad_factory,
-        segment_silence_sec_fn=providers.Callable(
-            _segment_silence_sec_fn, settings_repository=settings_repository
-        ),
-    )
-
-    segment_accumulator = providers.Singleton(
-        SegmentAccumulator,
-        broadcaster=broadcaster,
-    )
-
-    stt_event_relay = providers.Singleton(
-        SttEventRelay, app_state=app_state, accumulator=segment_accumulator
-    )
-
     pending_session_store = providers.Singleton(PendingSessionStore)
 
-    dictation_finalization_adapter = providers.Singleton(
-        DictationSessionFinalizationAdapter, pending_store=pending_session_store
-    )
+    segment_recorder = providers.Singleton(SegmentRecorder, broadcaster=broadcaster)
 
-    transcription_job_runner = providers.Singleton(
-        TranscriptionJobRunner,
-        app_state=app_state,
-        accumulator=segment_accumulator,
-        finalization_hook=dictation_finalization_adapter,
-        retained_sessions_fn=providers.Callable(
-            _herdr_slot_count_fn, settings_repository
-        ),
+    dictation_finalization_adapter = providers.Singleton(
+        DictationSessionFinalizationAdapter,
+        pending_store=pending_session_store,
+        segment_recorder=segment_recorder,
     )
 
     recording_session_service = providers.Singleton(
         RecordingSessionService,
         app_state=app_state,
-        audio_pipeline=audio_pipeline_coordinator,
-        event_relay=stt_event_relay,
-        transcription_runner=transcription_job_runner,
+        audio_capture=audio_capture,
+        vad_factory=vad_factory,
+        broadcaster=broadcaster,
+        finalization_hook=dictation_finalization_adapter,
+        transcriber_config_fn=transcriber_config_fn,
+        retained_count_fn=providers.Callable(_retained_count_fn, settings_repository),
+        segment_silence_sec_fn=providers.Callable(
+            _dynamic_float_fn, settings_repository, "segment_silence_sec"
+        ),
         max_session_duration_sec_fn=providers.Callable(
             _dynamic_float_fn, settings_repository, "max_session_duration_sec"
         ),
         silence_timeout_sec_fn=providers.Callable(
             _dynamic_float_fn, settings_repository, "silence_timeout_sec"
         ),
+        latency_hook=stt_latency_recorder,
+        sample_rate=settings.provided.stt_sample_rate,
     )
 
     history_repository = providers.Singleton(

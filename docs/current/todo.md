@@ -1,42 +1,55 @@
-# STT リトライ対応 (Fraetor 側) ToDo
+# Fraetor v0.6.0 追従 ToDo
 
-対象は spec.md「実装順序」の手順4〜5 のうち、コード・単体テスト・docs と E2E テストコードの追加まで。
-E2E の実行は含めない(全フェーズ完了後にユーザー確認のうえ行う)。
-手順0(意図翻訳の削除、7aa4540)と手順1〜3(fraetor-dictation v0.5.0 リリース済み)は完了済み。
+対象は spec.md のうち Fraetor 側(「設計: Fraetor」「テスト > Fraetor」、実装順序の手順4)だけ。
+ライブラリ側(手順2〜3)は fraetor-dictation v0.6.0 としてリリース済み。E2E の実行(手順5)は含めない。
+ブランチは `feat/v060-host`(作成済み)。
+spec.md と `.claude/plans/stt-v060-library-deviations.md` が食い違う箇所は deviations を優先する。
+どのフェーズも、終えた時点で mypy・pytest・import-linter が通ること。
 
-spec.md とライブラリの実際の API が食い違う箇所は
-`/Users/nakai-ryo/work/Fraetor/.claude/plans/stt-retry-library-deviations.md` を優先する。
+## phase1: v0.6.0 への追従(設定・DI・再試行ルート・区間の記録係・履歴)
+目的: ライブラリを v0.6.0 に上げ、旧部品(runner・accumulator・relay・coordinator・`create_stt_engine`)をやめて
+新しい `RecordingSessionService` で今の機能を動かす。`RecordingSession` から segments が無くなるので、
+区間の記録係と履歴の組み立て直しもこのフェーズで閉じる。
 
-## phase1: v0.5.0 への追従とサーバー側の挙動
-目的: fraetor-dictation を v0.5.0 に進め、`TranscriptionQueue` から `TranscriptionJobRunner` への置き換え・リトライ設定の配線・再試行 API・空テキストの確定・履歴の並び順までをサーバー側で閉じる。画面は触らない。
+- [x] `.claude/plans/stt-v060-library-deviations.md` と fraetor-dictation の `git diff v0.5.1..v0.6.0`(公開口・README・`docs/boundary.md`)を読み、spec.md との食い違いを把握する
+- [x] `uv add` で fraetor-dictation を v0.6.0 のタグに進める
+- [x] `src/shared/config/dynamic_settings.py`  # `stalled_audio_retention_count`(既定 5、ge=0)
+- [x] `tests/shared/config/test_dynamic_settings.py`  # 既定値と、この項目の無い旧設定ファイルの読み込み
+- [x] `src/transcript_history/application/segment_recorder.py`  # 新設。`recognized` を session_id ごとに `{chunk_index: text}` で記録、`retry_expired` で破棄、直近 100 セッションまで、取り出したら破棄
+- [x] `tests/transcript_history/application/test_segment_recorder.py`
+- [x] `src/transcript_history/domain/models.py`  # `FinalizedSession.from_recording` を、segments の無い `RecordingSession` と記録係の区間から作る形に。履歴の `segments` の保存形式は変えない
+- [x] `src/transcript_history/application/dictation_finalization_adapter.py`  # 確定時に記録係から区間を取り出す
+- [x] `tests/transcript_history/domain/test_models.py`
+- [x] `tests/transcript_history/application/test_dictation_finalization_adapter.py`
+- [x] `src/containers.py`  # `transcriber_config_fn`(呼ばれた時点の `settings.stt` から `STT_ENGINE_SPECS[engine].create` で作る)・`retained_count_fn`・記録係の購読タスク。旧プロバイダを削除
+- [x] `tests/test_containers.py`  # 録音中にエンジンを切り替えると新しいカードだけ新エンジン、再試行は押した時点のエンジン(偽サーバーに届くリクエストで確認)
+- [x] `src/presentation/routes/recording_routes.py`  # retry の呼び先を `retry_session` に。`stop_session` の新しい引数に合わせる
+- [x] `src/presentation/routes/shutdown_routes.py`  # 旧部品の参照を新しい `shutdown` に合わせる
+- [x] `src/presentation/routes/herdr_routes.py`・`src/presentation/app.py`・`src/stt_stats/application/latency_hook_adapter.py`  # v0.6.0 の公開口に合わせる(必要な箇所のみ)
+- [x] `tests/presentation/routes/test_recording_routes.py`
+- [x] `tests/presentation/routes/test_shutdown_routes.py`
+- [x] 設定画面に「止まった音声の保持数」(件)と注記を出す(`src/templates/index.html` の設定フォーム部分のみ)
 
-- [x] `.claude/plans/stt-retry-library-deviations.md` とライブラリの差分 (`git -C /Users/nakai-ryo/work/fraetor-dictation diff v0.4.0..v0.5.0`) を読み、spec.md からの食い違い(ランナーの引数・`start()` 廃止・`retry` が同期・`RecordingSessionService` の引数名・SSE ペイロード)を把握する
-- [x] `uv add` で fraetor-dictation を tag `v0.5.0` に進める(`pyproject.toml` / `uv.lock`)
-- [x] `src/shared/config/dynamic_settings.py`  # `SttSettings.retry: SttRetryPolicy`、`DynamicSettings.notify_empty_result`
-- [x] `tests/shared/config/test_jsonc_settings_repository.py`  # `retry` の無い既存設定ファイルが既定値で読めること
-- [x] `src/containers.py`  # `_stt_engine_factory` に `retry_policy_fn`、`transcription_job_runner`(`retained_sessions_fn`=`herdr_slot_count`)、`RecordingSessionService` の `transcription_runner`
-- [x] `tests/test_containers.py`  # `stt.retry` が実際の再送回数に効くこと(偽サーバーに届いたリクエスト数で確認)、ランナーの配線
-- [x] `src/presentation/app.py`  # lifespan の `start()` 削除と `app.state` の名前の追従
-- [x] `src/presentation/routes/shutdown_routes.py`  # `TranscriptionJobRunner` の `shutdown` へ追従
-- [x] `tests/presentation/routes/test_shutdown_routes.py`  # 同上
-- [x] `src/presentation/routes/recording_routes.py`  # `POST /api/sessions/{session_id}/retry` → `{"accepted": bool}`
-- [x] `tests/presentation/routes/test_recording_routes.py`  # 受付可否が返ること(ランナーは偽物)
-- [x] `src/transcript_history/application/finalize_session_use_case.py`  # テキストが空(空白のみ含む)ならコピーも履歴保存もしない
-- [x] `tests/transcript_history/application/test_finalize_session_use_case.py`  # 同上
-- [x] `src/transcript_history/infrastructure/jsonl_history_repository.py`  # `list_all` を `started_at` の新しい順に
-- [x] `tests/transcript_history/infrastructure/test_jsonl_history_repository.py`  # 保存順ではなく `started_at` 順で返ること
+## phase2: 中止・校正の写し・宛先ごとの確定順(API と画面)
+目的: 中止 API と校正 API の `timeout_sec` を足し、画面を新しい SSE とカード単位の写しに合わせる。
+ブラウザ E2E のテストコードもここで書く(実行はしない)。
 
-## phase2: 画面
-目的: 設定画面の新項目と、カードの失敗・再試行・保持期限切れ・空結果の表示を `index.html` に実装し、ブラウザ E2E のテストコードを追加する。
+- [x] `src/presentation/routes/recording_routes.py`  # `POST /api/sessions/{session_id}/cancel` → `{"accepted": bool}`
+- [x] `tests/presentation/routes/test_recording_routes.py`  # 中止の受付可否
+- [x] `src/proofreading/application/proofread_text_use_case.py`  # `execute(text, *, timeout_sec=None)`
+- [x] `src/presentation/routes/proofread_routes.py`・`src/presentation/schemas/`  # 任意の `timeout_sec`
+- [x] `tests/proofreading/application/test_proofread_text_use_case.py`
+- [x] `tests/presentation/routes/test_proofread_routes.py`
+- [x] `src/templates/index.html`  # 宛先キーごとの確定順、カード作成時の校正の写し(手動再試行で写し直し)、[中止]ボタンと「中止しました」(エラートーストなし)、`recognized` の `chunk_index`、理由 `cancelled`→「中止」
+- [x] `tests/presentation/routes/test_page_routes.py`  # 画面の変更に関わる既存の検証があれば追従
+- [x] `tests/e2e/test_browser_ui.py`  # 別タブ宛てが待たされない・同じタブ宛ては待つ・宛先なしは録音順・中止表示・校正オフの後でも録音開始時の設定で校正
 
-- [x] `src/templates/index.html`  # 設定画面: 「自動リトライ回数」「1区間の文字起こし上限時間(リトライ込み)」(注記・タイムアウトより短いときの黄色警告)、「認識結果が空のとき通知する」。`notify_empty_result` のチェックボックスを置いたら `tests/presentation/routes/test_page_routes.py` の `_FORM_EXCLUDED_FIELDS` の扱い(phase1 でチェックボックスとして除外済み)と整合を確認する
-- [x] `src/templates/index.html`  # カード: `failed` / `retryExpired` / `retriedManually`、SSE (`processing` / `segment_retrying` / `transcription_stalled` / `session_end` / `retry_expired`) の表示とエラートースト、[再試行]ボタン、`tryAdvanceQueue` / `evictOldBlocks` / `maybeAutoSendToHerdr` / `manualSendBlock` の変更、空結果カードの削除とトースト
-- [x] `tests/e2e/test_browser_ui.py`  # 失敗表示・エラートースト・[再試行]・手動再試行後に Herdr 自動送信が走らないこと・失敗カードの送信ボタン、無音 WAV でカードが消えること(`notify_empty_result=false` ではトースト無し)
+## phase3: 実クラウド E2E のテストコードと docs
+目的: 実 MAI / Vertex の E2E を新しい構成に合わせ、設計文書と issue を実装に揃える(E2E の実行はしない)。
 
-## phase3: MAI E2E と docs
-目的: 実 MAI での停止→再試行の E2E テストコードを追加し、design.md を新しい挙動に書き換える。
-
-- [x] `tests/e2e/test_mai_transcribe.py`  # 極小 `timeout_sec`・`max_retries=1` で停止 → 履歴・クリップボードが空 → `/api/settings` で戻して `/api/sessions/{id}/retry` → 確定
-- [x] `tests/e2e/test_history.py`  # `TranscriptionQueue` を指すコメントの追従
-- [x] `design.md`  # STT 送信の失敗時の扱い(「リトライなし」)、SSE イベント一覧、設定項目、履歴の並び順、`TranscriptionQueue` の記述
-- [x] `docs/requirements.md` / `README.md`  # 失敗時の扱い・設定項目の記述があれば追従(requirements.md は 10e5dad 時点のスナップショットと明記された文書のため変更しない。README には該当記述なし)
+- [x] `tests/e2e/conftest.py`・`tests/e2e/e2e_entrypoint.py`  # 新しい DI・設定への追従(必要な箇所のみ)
+- [x] `tests/e2e/test_mai_transcribe.py`  # 録音中に中止 → 止まったカード → Gemini に切り替えて再試行 → Gemini で確定。v0.5.1 の「止まる → 再試行」を新構成に追従
+- [x] `tests/e2e/test_history.py`  # 履歴の segments が記録係経由で残ること
+- [x] `design.md`(リポジトリ直下)  # STT 送信の構成、SSE、設定、確定の順番、校正、履歴の segments、中止
+- [x] `docs/issues/0006`・`0010`・`0011`  # 関連記述を新しい構成に合わせる
+- [x] `CLAUDE.md`  # dictation モジュール節の `SegmentLifecycleHookPort` など、v0.6.0 で消えた名前の記述を直す

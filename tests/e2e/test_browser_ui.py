@@ -65,6 +65,19 @@ window.AudioContext = class {
 """
 
 
+_FAKE_EVENT_SOURCE_SCRIPT = """
+window.EventSource = class {
+  constructor() { this.listeners = {}; this.onerror = null; window.__sse = this; }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  close() {}
+};
+window.__emit = (type, data) => {
+  const event = { data: JSON.stringify(data) };
+  for (const fn of window.__sse.listeners[type] ?? []) fn(event);
+};
+"""
+
+
 class TestBrowserUi:
     def test_sound_unlocks_without_interaction_when_autoplay_allowed(
         self, page: Page, fraetor_server_with_audio: Callable[[str], str]
@@ -342,7 +355,8 @@ class TestSttFailureUi:
         retry_button.click()
 
         page.wait_for_function(
-            f"{session}?.finalized === true && !finalizing", timeout=_UI_WAIT_MS
+            f"{session}?.finalized === true && finalizingKeys.size === 0",
+            timeout=_UI_WAIT_MS,
         )
         assert "トグル" in textarea.input_value()
         assert retry_button.is_hidden()
@@ -389,6 +403,237 @@ class TestEmptyResultUi:
         toast = page.locator("#copy-toast")
         assert toast.inner_text() == ""
         assert "opacity-0" in (toast.get_attribute("class") or "")
+
+
+class _InterceptedUi:
+    """SSE と API を横取りした画面。サーバーは画面と設定の配信だけに使う。
+
+    SSE は `EventSource` を偽物に差し替え、テストから `__emit` でイベントを
+    流す。校正・確定・Herdr 送信・中止の API は横取りして、届いた順に記録する
+    (校正は文字に「校正:」を付けて返す)。
+    """
+
+    def __init__(self, page: Page, base_url: str) -> None:
+        self.page = page
+        self.proofread_requests: list[dict[str, object]] = []
+        self.finalized: list[str] = []
+        self.herdr_sends: list[tuple[str, str]] = []
+        self.cancels: list[str] = []
+        page.add_init_script(_FAKE_EVENT_SOURCE_SCRIPT + _RECORD_CLIPBOARD_SCRIPT)
+        page.route("**/api/proofread", self._proofread)
+        page.route("**/api/finalize-session", self._finalize)
+        page.route("**/api/send-to-herdr", self._send_to_herdr)
+        page.route("**/api/sessions/*/cancel", self._cancel)
+        page.goto(base_url)
+        page.wait_for_function("window.__sse !== undefined", timeout=_UI_WAIT_MS)
+
+    def _proofread(self, route: Route) -> None:
+        body = json.loads(route.request.post_data or "{}")
+        self.proofread_requests.append(body)
+        route.fulfill(json={"text": f"校正:{body['text']}", "proofread": True})
+
+    def _finalize(self, route: Route) -> None:
+        body = json.loads(route.request.post_data or "{}")
+        self.finalized.append(body["session_id"])
+        route.fulfill(json={"ok": True})
+
+    def _send_to_herdr(self, route: Route) -> None:
+        body = json.loads(route.request.post_data or "{}")
+        self.herdr_sends.append((body["pane_id"], body["text"]))
+        route.fulfill(json={"success": True})
+
+    def _cancel(self, route: Route) -> None:
+        self.cancels.append(route.request.url.split("/")[-2])
+        route.fulfill(json={"accepted": True})
+
+    def emit(self, event: str, data: dict[str, object]) -> None:
+        self.page.evaluate("([t, d]) => window.__emit(t, d)", [event, data])
+
+    def start(self, session_id: str, pane_id: str | None = None) -> None:
+        """録音を始める (`pane_id` を渡すと、そのタブ宛ての Herdr 送信付き)。"""
+        self.emit(
+            "status",
+            {
+                "recording": True,
+                "session_id": session_id,
+                "target_pane_id": pane_id,
+                "target_pane_label": pane_id,
+                "herdr_requested": pane_id is not None,
+            },
+        )
+
+    def stop(self, session_id: str, text: str) -> None:
+        """1区間を認識させてから録音を止める (Herdr 送信は確定済み)。"""
+        self.emit(
+            "recognized", {"session_id": session_id, "chunk_index": 0, "text": text}
+        )
+        self.emit(
+            "status",
+            {
+                "recording": False,
+                "session_id": session_id,
+                "herdr_send_confirmed": True,
+            },
+        )
+
+    def end(self, session_id: str) -> None:
+        self.emit(
+            "session_end",
+            {"session_id": session_id, "stalled": False, "retried_manually": False},
+        )
+
+    def wait_finalized(self, *session_ids: str) -> None:
+        """カードの確定と、それに続く Herdr 自動送信が終わるまで待つ。"""
+        ids = json.dumps(list(session_ids))
+        self.page.wait_for_function(
+            f"{ids}.every(id => sessionQueue.find(s => s.id === id)?.finalized)"
+            " && finalizingKeys.size === 0",
+            timeout=_UI_WAIT_MS,
+        )
+
+    def is_finalized(self, session_id: str) -> bool:
+        return bool(
+            self.page.evaluate(
+                f"!!sessionQueue.find(s => s.id === '{session_id}')?.finalized"
+            )
+        )
+
+
+class TestFinalizationOrderUi:
+    def test_other_tab_is_not_blocked_but_same_tab_waits(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """タブA宛てのカード1がリトライ中でも、タブB宛てのカード2は先に
+        Herdr へ送られる。同じタブA宛てのカード3はカード1を待ち、録音順に送られる。"""
+        ui = _InterceptedUi(page, fraetor_server_with_audio("03_silence_only.wav"))
+
+        ui.start("card1", "paneA")
+        ui.stop("card1", "一")
+        ui.emit(
+            "segment_retrying",
+            {
+                "session_id": "card1",
+                "chunk_index": 0,
+                "attempt": 1,
+                "max_retries": 3,
+                "error_kind": "timeout",
+                "status_code": None,
+                "message": "timeout",
+            },
+        )
+        ui.start("card2", "paneB")
+        ui.stop("card2", "二")
+        ui.end("card2")
+        ui.start("card3", "paneA")
+        ui.stop("card3", "三")
+        ui.end("card3")
+
+        ui.wait_finalized("card2")
+        assert ui.herdr_sends == [("paneB", "校正:二")]
+        assert not ui.is_finalized("card3")
+
+        ui.end("card1")
+
+        ui.wait_finalized("card1", "card3")
+        assert ui.herdr_sends == [
+            ("paneB", "校正:二"),
+            ("paneA", "校正:一"),
+            ("paneA", "校正:三"),
+        ]
+
+    def test_cards_without_destination_finalize_in_recording_order(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """Herdr に送らないカードは、1つの宛先 (クリップボード) として録音順に確定する。
+
+        後のカードが先に文字起こしを終えても、前のカードの確定を待つ。
+        """
+        ui = _InterceptedUi(page, fraetor_server_with_audio("03_silence_only.wav"))
+
+        ui.start("first")
+        ui.stop("first", "前")
+        ui.start("second")
+        ui.stop("second", "後")
+        ui.end("second")
+        page.wait_for_timeout(500)
+        assert ui.finalized == []
+
+        ui.end("first")
+
+        ui.wait_finalized("first", "second")
+        assert ui.finalized == ["first", "second"]
+
+
+class TestCancelUi:
+    def test_cancelled_card_shows_cancelled_and_retry_without_error_toast(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """録音中のカードの[中止]で中止 API が呼ばれ、止まったカードは
+        「中止しました」と[再試行]を出す。エラートーストは出さない。"""
+        ui = _InterceptedUi(page, fraetor_server_with_audio("03_silence_only.wav"))
+        ui.start("card")
+        cancel_button = page.locator("#block-cancel-card")
+        assert cancel_button.is_visible()
+
+        with page.expect_request("**/api/sessions/card/cancel"):
+            cancel_button.click()
+        ui.emit(
+            "status",
+            {"recording": False, "session_id": "card", "herdr_send_confirmed": False},
+        )
+        ui.emit(
+            "transcription_stalled",
+            {
+                "session_id": "card",
+                "chunk_index": 0,
+                "error_kind": "cancelled",
+                "status_code": None,
+                "message": "cancelled",
+            },
+        )
+        ui.emit("session_end", {"session_id": "card", "stalled": True})
+
+        page.locator("#block-retry-card").wait_for(state="visible", timeout=_UI_WAIT_MS)
+        assert page.locator("#block-status-card").inner_text() == "中止しました"
+        assert cancel_button.is_hidden()
+        toast = page.locator("#copy-toast")
+        assert toast.inner_text() == ""
+        assert "opacity-0" in (toast.get_attribute("class") or "")
+        assert ui.cancels == ["card"]
+
+
+class TestProofreadSnapshotUi:
+    def test_card_uses_proofread_settings_from_recording_start(
+        self, page: Page, fraetor_server_with_audio: Callable[..., str]
+    ) -> None:
+        """録音開始後に校正をオフにしても、そのカードは録音開始時の設定
+        (オン・その時点のタイムアウト) で校正される。次のカードは校正しない。"""
+        ui = _InterceptedUi(
+            page,
+            fraetor_server_with_audio(
+                "03_silence_only.wav", settings_overrides={"proofread_timeout_sec": 12}
+            ),
+        )
+        page.wait_for_function("proofreadTimeoutSec === 12", timeout=_UI_WAIT_MS)
+        assert page.locator("#proofread-toggle").inner_text() == "ON"
+
+        ui.start("before_off")
+        page.locator("#proofread-toggle").click()
+        assert page.locator("#proofread-toggle").inner_text() == "OFF"
+        ui.stop("before_off", "録音中に切った")
+        ui.end("before_off")
+        ui.wait_finalized("before_off")
+
+        ui.start("after_off")
+        ui.stop("after_off", "切った後")
+        ui.end("after_off")
+        ui.wait_finalized("after_off")
+
+        assert ui.proofread_requests == [{"text": "録音中に切った", "timeout_sec": 12}]
+        assert page.locator("#block-textarea-before_off").input_value() == (
+            "校正:録音中に切った"
+        )
+        assert page.locator("#block-textarea-after_off").input_value() == "切った後"
 
 
 def _record_with_herdr_request(page: Page) -> str:

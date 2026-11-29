@@ -4,9 +4,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from dictation.domain.models import Segment
-
-from src.transcript_history.domain.models import FinalizedSession
+from src.transcript_history.domain.models import FinalizedSession, Segment
 from src.transcript_history.infrastructure.jsonl_history_repository import (
     JsonlHistoryRepository,
 )
@@ -22,7 +20,7 @@ def _make_session(
 ) -> FinalizedSession:
     if segments is None:
         segments = [
-            Segment(id=0, text="校正済み。"),
+            Segment(chunk_index=0, text="校正済み。"),
         ]
     return FinalizedSession(
         id="test-session-id",
@@ -77,8 +75,8 @@ class TestSave:
 
         session = _make_session(
             segments=[
-                Segment(id=0, text="資料を準備しておいてください。"),
-                Segment(id=1, text="よろしくお願いします。"),
+                Segment(chunk_index=0, text="資料を準備しておいてください。"),
+                Segment(chunk_index=1, text="よろしくお願いします。"),
             ],
         )
         repo.save(session)

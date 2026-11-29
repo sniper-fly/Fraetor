@@ -21,7 +21,7 @@ ffmpeg -y -f avfoundation -i ":<デバイス番号>" -ar 16000 -ac 1 -sample_fmt
 
 録音後、プロジェクトの `SileroSpeechActivityDetector` に直接通して発話区間の
 検出位置・末尾の無音余白を確認すると、話し終わりが録れているか目視より確実に
-判定できる (詳細は `AudioPipelineCoordinator` のテスト・実装コード参照)。
+判定できる (詳細は fraetor-dictation の区切り係 `SegmentCutter` のテスト・実装コード参照)。
 
 ## 必要なファイル
 
