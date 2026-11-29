@@ -60,10 +60,12 @@ FastAPIルートへの`@inject`+`Provide[]`wiringは使用しない(mypy strict
 音声認識機能(旧`src/dictation/`)は[fraetor-dictation](https://github.com/sniper-fly/fraetor-dictation)
 として切り出し済み。Fraetorは`uv add`でgitタグ指定して依存し、
 importパッケージ名は`dictation`(`src.dictation`ではない)。
-`SegmentLifecycleHookPort`/`RecognizedTextTransformPort`/
-`SessionFinalizationHookPort`等のポートはこのライブラリのdomain層に
-定義されており、Fraetor側の実装(`transcript_history`等)がアダプタとして接続する
-(`SegmentLifecycleHookPort`/`RecognizedTextTransformPort`は現在未接続)。
+`SessionFinalizationHookPort`/`SttLatencyHookPort`/`RecognizedTextTransformPort`
+等のポートはこのライブラリのdomain層に定義されており、Fraetor側の実装
+(`transcript_history`・`stt_stats`等)がアダプタとして接続する
+(`RecognizedTextTransformPort`は現在未接続)。ライブラリは区間ごとの文字を
+持たず`recognized`を配信するだけなので、履歴の`segments`はFraetorの
+区間の記録係(`SegmentRecorder`)が拡声器を購読して組み立てる。
 
 dictation自体の改良(バグ修正・機能追加)はこのリポジトリではなく
 fraetor-dictationリポジトリ側で行う。ローカルのクローン先は

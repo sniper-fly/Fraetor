@@ -47,9 +47,9 @@ spec.md と `.claude/plans/stt-v060-library-deviations.md` が食い違う箇所
 ## phase3: 実クラウド E2E のテストコードと docs
 目的: 実 MAI / Vertex の E2E を新しい構成に合わせ、設計文書と issue を実装に揃える(E2E の実行はしない)。
 
-- [ ] `tests/e2e/conftest.py`・`tests/e2e/e2e_entrypoint.py`  # 新しい DI・設定への追従(必要な箇所のみ)
-- [ ] `tests/e2e/test_mai_transcribe.py`  # 録音中に中止 → 止まったカード → Gemini に切り替えて再試行 → Gemini で確定。v0.5.1 の「止まる → 再試行」を新構成に追従
-- [ ] `tests/e2e/test_history.py`  # 履歴の segments が記録係経由で残ること
-- [ ] `docs/design.md`  # STT 送信の構成、SSE、設定、確定の順番、校正、履歴の segments、中止
-- [ ] `docs/issues/0006`・`0010`・`0011`  # 関連記述を新しい構成に合わせる
-- [ ] `CLAUDE.md`  # dictation モジュール節の `SegmentLifecycleHookPort` など、v0.6.0 で消えた名前の記述を直す
+- [x] `tests/e2e/conftest.py`・`tests/e2e/e2e_entrypoint.py`  # 新しい DI・設定への追従(必要な箇所のみ)
+- [x] `tests/e2e/test_mai_transcribe.py`  # 録音中に中止 → 止まったカード → Gemini に切り替えて再試行 → Gemini で確定。v0.5.1 の「止まる → 再試行」を新構成に追従
+- [x] `tests/e2e/test_history.py`  # 履歴の segments が記録係経由で残ること
+- [x] `design.md`(リポジトリ直下)  # STT 送信の構成、SSE、設定、確定の順番、校正、履歴の segments、中止
+- [x] `docs/issues/0006`・`0010`・`0011`  # 関連記述を新しい構成に合わせる
+- [x] `CLAUDE.md`  # dictation モジュール節の `SegmentLifecycleHookPort` など、v0.6.0 で消えた名前の記述を直す

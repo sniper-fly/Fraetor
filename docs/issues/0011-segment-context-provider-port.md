@@ -26,6 +26,9 @@
 
 ## 関連
 
-- fraetor-dictation v0.6.0 で、タイミングだけを知らせていた `SegmentLifecycleHookPort` は利用者がいないため削除する。
+- fraetor-dictation v0.6.0 で、タイミングだけを知らせていた `SegmentLifecycleHookPort` は利用者がいないため削除した。
   この口はその置き換えとして、実物に合わせて設計する
+- v0.6.0 の区間(`Chunk`: `chunk_index`・`wav`・`phase`)と区切り係(`SegmentCutter`)・区間キュー(`ChunkQueue`)が
+  実装済みなので、付加情報は `Chunk` に載せて運ぶ形になる。Fraetor 側では区間の記録係(`SegmentRecorder`)が
+  `recognized` を区間番号ごとに記録しているため、`context` が届けばそこに並べて持てる
 - 認識結果を流す前に変換する `RecognizedTextTransformPort` は残す。付加情報が届くようになったら引数に足す
