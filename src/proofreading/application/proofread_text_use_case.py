@@ -23,13 +23,19 @@ class ProofreadTextUseCase:
         self._proofreader = proofreader
         self._settings_repository = settings_repository
 
-    async def execute(self, text: str) -> tuple[str, bool]:
-        """校正済みテキストと、校正が行われたかを返す。"""
+    async def execute(
+        self, text: str, *, timeout_sec: float | None = None
+    ) -> tuple[str, bool]:
+        """校正済みテキストと、校正が行われたかを返す。
+
+        `timeout_sec` を渡せばその値で打ち切る (画面はカード作成時に写し取った
+        値を渡す。録音後に設定を変えても、そのカードには録音開始時の値を使う
+        ため)。省くと、実行ごとに設定から読む。
+        """
         if self._proofreader is None:
             return text, False
-        # タイムアウトは校正の実行ごとに読む (設定画面からの変更を次回の
-        # 校正から反映するため)。
-        timeout_sec = self._settings_repository.get().proofread_timeout_sec
+        if timeout_sec is None:
+            timeout_sec = self._settings_repository.get().proofread_timeout_sec
         try:
             result = await asyncio.wait_for(
                 self._proofreader.proofread(text), timeout=timeout_sec

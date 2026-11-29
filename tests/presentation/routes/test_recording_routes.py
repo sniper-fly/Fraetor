@@ -68,6 +68,31 @@ class TestRetrySession:
         assert response.json() == {"accepted": False}
 
 
+class TestCancelSession:
+    def test_returns_accepted_when_service_accepts(self, client: TestClient) -> None:
+        mock_service = AsyncMock()
+        mock_service.cancel_session.return_value = True
+        client.app.state.recording_session_service = mock_service  # type: ignore[attr-defined]
+
+        response = client.post("/api/sessions/abc/cancel")
+
+        assert response.status_code == 200
+        assert response.json() == {"accepted": True}
+        mock_service.cancel_session.assert_called_once_with("abc")
+
+    def test_returns_not_accepted_when_service_rejects(
+        self, client: TestClient
+    ) -> None:
+        mock_service = AsyncMock()
+        mock_service.cancel_session.return_value = False
+        client.app.state.recording_session_service = mock_service  # type: ignore[attr-defined]
+
+        response = client.post("/api/sessions/abc/cancel")
+
+        assert response.status_code == 200
+        assert response.json() == {"accepted": False}
+
+
 class TestEventsSSE:
     async def test_sends_keepalive(self, client: TestClient) -> None:
         """keepalive間隔経過後にkeepaliveイベントが生成される。"""

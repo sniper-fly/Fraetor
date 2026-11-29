@@ -131,10 +131,14 @@ function refreshSoundSettings(settings) {
 
 // 結果が空のブロックを消すときのトースト。起動時と設定の保存時に更新する。
 let notifyEmptyResult = true;
+// 校正タイムアウト。カード作成時 (と手動再試行時) にカードへ写し取る。
+// 読み込み前 (null) なら /api/proofread に渡さず、サーバーの設定値を使わせる。
+let proofreadTimeoutSec = null;
 
 function refreshRuntimeSettings(settings) {
   refreshSoundSettings(settings);
   notifyEmptyResult = settings.notify_empty_result !== false;
+  proofreadTimeoutSec = settings.proofread_timeout_sec ?? null;
 }
 
 // 効果音が有効なのに AudioContext が動いていないときだけ 🔇 を出す。
@@ -273,15 +277,19 @@ function escapeAttr(text) {
 // --- セッションごとの表示ブロック ---
 // 各要素: { id, text, ended, finalized, herdrRequested, herdrSendConfirmed,
 //           herdrAutoSendAttempted, targetPaneId, targetPaneLabel, selectedPaneId,
-//           proofreadSucceeded, failed, retryExpired, retriedManually,
+//           proofreadEnabled, proofreadTimeoutSec, proofreadSucceeded,
+//           failed, retryExpired, retriedManually, cancelRequested,
 //           statusKind, statusText }
 // 直近 maxBlocks 件 (新しいものが上) をブロックとして同時表示する。
-// 古いものから順に1件ずつ校正→finalize-sessionを行い、finalized化されたブロックは
-// 手動送信ボタンが有効になる (Herdr確定済みなら自動送信も走る)。
+// 確定 (校正→finalize-session) は宛先キー (destinationKey) ごとに古いものから
+// 1件ずつ行い、宛先が違えば待たない。finalized化されたブロックは手動送信ボタンが
+// 有効になる (Herdr確定済みなら自動送信も走る)。
 // failed (文字起こしが止まって手動再試行待ち) のブロックは確定せずに飛ばし、
-// 後ろのブロックの確定を止めない。statusKind は 'retrying' | 'error' | 'expired' | null。
+// 後ろのブロックの確定を止めない。statusKind は 'retrying' | 'error' | 'cancelled' | 'expired' | null。
+// 校正のオン/オフとタイムアウトは、カード作成時の値を写し取って使う
+// (手動再試行では押した時点の値に写し直す)。
 let sessionQueue = [];
-let finalizing = false;
+const finalizingKeys = new Set(); // 確定処理中の宛先キー
 let maxBlocks = 4; // 起動時に /api/settings の herdr_slot_count で上書きする
 
 function getOrCreateSession(id, opts = {}) {
@@ -298,10 +306,13 @@ function getOrCreateSession(id, opts = {}) {
       targetPaneId: opts.targetPaneId ?? null,
       targetPaneLabel: opts.targetPaneLabel ?? null,
       selectedPaneId: null,
+      proofreadEnabled: isProofreadEnabled(),
+      proofreadTimeoutSec,
       proofreadSucceeded: true,
       failed: false,
       retryExpired: false,
       retriedManually: false,
+      cancelRequested: false,
       statusKind: null,
       statusText: '',
     };
@@ -309,6 +320,18 @@ function getOrCreateSession(id, opts = {}) {
     syncBlocks();
   }
   return session;
+}
+
+// 確定を直列にする単位。Herdr に送るカードは送信先のタブ (録音開始時の
+// targetPaneId) ごと、送らないカードと送信先未検出のカードは「クリップボード」
+// という1つの宛先にまとめる。
+function destinationKey(session) {
+  return session.herdrRequested ? (session.targetPaneId ?? '__clipboard__') : '__clipboard__';
+}
+
+// 録音中・文字起こし中・再試行中 (終わっても止まってもいない) のカードだけ中止できる。
+function isCancelable(session) {
+  return !session.ended && !session.failed && !session.finalized;
 }
 
 // 失敗したブロックも押し出す (画面に固定しない)。音声の保持はサーバー側が
@@ -338,6 +361,8 @@ function blockHtml(session) {
           class="flex-1 min-w-0 bg-gray-900 text-gray-100 text-xs px-2 py-1 rounded border border-gray-700 focus:outline-none focus:border-blue-500">
           <option value="${escapeAttr(session.targetPaneId ?? '')}">${escapeHtml(paneLabel)}</option>
         </select>
+        <button id="block-cancel-${session.id}" onclick="cancelBlock('${session.id}')"
+          class="hidden px-3 py-1 rounded text-xs font-medium shrink-0">中止</button>
         <button id="block-retry-${session.id}" onclick="retryBlock('${session.id}')"
           class="hidden px-3 py-1 rounded text-xs font-medium shrink-0">再試行</button>
         <button id="block-send-${session.id}" onclick="manualSendBlock('${session.id}')"
@@ -348,7 +373,8 @@ function blockHtml(session) {
 
 const BUTTON_ENABLED_CLASS = 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-blue-600 hover:bg-blue-700 text-white';
 const BUTTON_DISABLED_CLASS = 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-gray-700 text-gray-500 cursor-not-allowed';
-const STATUS_CLASSES = { retrying: 'text-yellow-400', error: 'text-red-400', expired: 'text-gray-400' };
+const CANCEL_BUTTON_CLASS = 'px-3 py-1 rounded text-xs font-medium shrink-0 bg-gray-600 hover:bg-red-700 text-white';
+const STATUS_CLASSES = { retrying: 'text-yellow-400', error: 'text-red-400', cancelled: 'text-gray-300', expired: 'text-gray-400' };
 
 // 送信ボタン・再試行ボタン・状態表示を、ブロックの状態に合わせて更新する。
 // 失敗したブロックは確定処理を通らないため、送信ボタンは textarea の中身の有無で決める。
@@ -364,6 +390,11 @@ function updateBlockControls(session) {
   if (retryBtn) {
     retryBtn.disabled = session.retryExpired;
     retryBtn.className = `${session.retryExpired ? BUTTON_DISABLED_CLASS : BUTTON_ENABLED_CLASS}${session.failed ? '' : ' hidden'}`;
+  }
+  const cancelBtn = document.getElementById(`block-cancel-${session.id}`);
+  if (cancelBtn) {
+    cancelBtn.disabled = session.cancelRequested;
+    cancelBtn.className = `${session.cancelRequested ? BUTTON_DISABLED_CLASS : CANCEL_BUTTON_CLASS}${isCancelable(session) ? '' : ' hidden'}`;
   }
   const status = document.getElementById(`block-status-${session.id}`);
   if (status) {
@@ -383,7 +414,7 @@ function onBlockTextareaInput(sessionId) {
   if (session) updateBlockControls(session);
 }
 
-const STT_ERROR_LABELS = { timeout: 'タイムアウト', network: '通信エラー', other: 'エラー' };
+const STT_ERROR_LABELS = { timeout: 'タイムアウト', network: '通信エラー', cancelled: '中止', other: 'エラー' };
 function sttErrorReason(errorKind, statusCode) {
   if (errorKind === 'http') return `HTTP ${statusCode ?? '?'}`;
   return STT_ERROR_LABELS[errorKind] ?? 'エラー';
@@ -449,27 +480,43 @@ function updateBlockInterim(sessionId, text) {
   interim.innerHTML = text ? `${escapeHtml(text)} <span class="text-xs">[認識中]</span>` : '';
 }
 
-async function tryAdvanceQueue() {
-  if (finalizing) return;
-  const front = sessionQueue.find(s => !s.finalized && !s.failed);
+// 宛先キーごとに「まだ確定しておらず失敗もしていない一番古いカード」を確定する。
+// そのカードが文字起こし中なら、同じ宛先の後ろのカードは待つ。
+function tryAdvanceQueue() {
+  const keys = new Set(sessionQueue.map(destinationKey));
+  for (const key of keys) {
+    if (!finalizingKeys.has(key)) advanceDestination(key);
+  }
+}
+
+async function advanceDestination(key) {
+  const front = sessionQueue.find(s => destinationKey(s) === key && !s.finalized && !s.failed);
   if (!front || !front.ended) return;
 
-  finalizing = true;
-  const frontTextarea = document.getElementById(`block-textarea-${front.id}`);
-  if (!(frontTextarea ? frontTextarea.value : front.text).trim()) {
-    await finalizeEmptySession(front);
-    finalizing = false;
-    tryAdvanceQueue();
-    return;
+  finalizingKeys.add(key);
+  try {
+    const frontTextarea = document.getElementById(`block-textarea-${front.id}`);
+    if (!(frontTextarea ? frontTextarea.value : front.text).trim()) {
+      await finalizeEmptySession(front);
+    } else {
+      await finalizeSession(front);
+    }
+  } finally {
+    finalizingKeys.delete(key);
   }
+  tryAdvanceQueue(); // 同じ宛先の次のカードが既にended済みなら連続処理
+}
 
-  if (isProofreadEnabled() && front.text.trim()) {
+async function finalizeSession(front) {
+  if (front.proofreadEnabled && front.text.trim()) {
     updateBlockInterim(front.id, '校正中...');
     try {
+      const body = { text: front.text };
+      if (front.proofreadTimeoutSec !== null) body.timeout_sec = front.proofreadTimeoutSec;
       const res = await fetch('/api/proofread', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: front.text }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       const textarea = document.getElementById(`block-textarea-${front.id}`);
@@ -496,8 +543,6 @@ async function tryAdvanceQueue() {
   if (front.herdrRequested) await maybeAutoSendToHerdr(front);
 
   syncBlocks();
-  finalizing = false;
-  tryAdvanceQueue(); // 次のセッションが既にended済みなら連続処理
 }
 
 // 全区間が成功したのに文字が無いブロック。サーバーはコピーも履歴保存もしないが、
@@ -518,11 +563,14 @@ async function finalizeEmptySession(session) {
 }
 
 // 状態の切り替え (再試行中・確定・再び失敗) は SSE で受け取る。
+// 手動の再試行は押した時点の設定を使うため、校正の写しもここで取り直す。
 async function retryBlock(sessionId) {
   const session = sessionQueue.find(s => s.id === sessionId);
   if (!session) return;
   const btn = document.getElementById(`block-retry-${sessionId}`);
   if (btn) btn.disabled = true;
+  session.proofreadEnabled = isProofreadEnabled();
+  session.proofreadTimeoutSec = proofreadTimeoutSec;
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/retry`, { method: 'POST' });
     const data = await res.json();
@@ -531,6 +579,24 @@ async function retryBlock(sessionId) {
     if (btn) btn.disabled = false;
     showToast('再試行の要求に失敗しました', true);
   }
+}
+
+// 中止の結果 (止まったカードになる) は SSE で受け取る。受け付けられなかった
+// (送り終えた直後など) ときは、その後の SSE で表示が進むので何もしない。
+async function cancelBlock(sessionId) {
+  const session = sessionQueue.find(s => s.id === sessionId);
+  if (!session) return;
+  session.cancelRequested = true;
+  updateBlockControls(session);
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' });
+    const data = await res.json();
+    if (!data.accepted) session.cancelRequested = false;
+  } catch {
+    session.cancelRequested = false;
+    showToast('中止の要求に失敗しました', true);
+  }
+  updateBlockControls(session);
 }
 
 function markRetryExpired(session) {
@@ -622,11 +688,8 @@ async function initMaxBlocks() {
 function connectSSE() {
   const evtSource = new EventSource('/events');
 
-  evtSource.addEventListener('interim', (e) => {
-    const data = JSON.parse(e.data);
-    updateBlockInterim(data.session_id, data.text);
-  });
-
+  // chunk_index は区間の番号。ライブラリは区間を順に送って順に知らせるため、
+  // 表示は届いた順に末尾へ足す (区間ごとの記録はサーバーの記録係が持つ)。
   evtSource.addEventListener('recognized', (e) => {
     const data = JSON.parse(e.data);
     const session = getOrCreateSession(data.session_id);
@@ -643,6 +706,7 @@ function connectSSE() {
     if (session) {
       session.ended = false;
       session.failed = false;
+      session.cancelRequested = false;
       setBlockStatus(session, null, '');
     }
     updateBlockInterim(data.session_id, data.message || '文字起こし中...');
@@ -656,10 +720,15 @@ function connectSSE() {
       `⟳ 再試行中 (${data.attempt}/${data.max_retries}) — ${sttErrorReason(data.error_kind, data.status_code)}`);
   });
 
+  // 中止はユーザーの操作なので、エラーではなく「中止しました」と出す (トーストなし)。
   evtSource.addEventListener('transcription_stalled', (e) => {
     const data = JSON.parse(e.data);
-    const message = `⚠ 文字起こしに失敗しました(${sttErrorReason(data.error_kind, data.status_code)}: ${data.message})`;
     const session = sessionQueue.find(s => s.id === data.session_id);
+    if (data.error_kind === 'cancelled') {
+      if (session) setBlockStatus(session, 'cancelled', '中止しました');
+      return;
+    }
+    const message = `⚠ 文字起こしに失敗しました(${sttErrorReason(data.error_kind, data.status_code)}: ${data.message})`;
     if (session) setBlockStatus(session, 'error', message);
     showToast(message, true);
   });
@@ -699,6 +768,7 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     const session = getOrCreateSession(data.session_id);
     session.ended = true;
+    session.cancelRequested = false;
     if (data.stalled) {
       session.failed = true;
       updateBlockControls(session);
@@ -707,6 +777,7 @@ function connectSSE() {
       session.failed = false;
       session.retriedManually = !!data.retried_manually;
       if (session.statusKind === 'retrying') setBlockStatus(session, null, '');
+      updateBlockControls(session); // 中止ボタンを隠す
     }
     tryAdvanceQueue(); // 失敗したブロックは飛ばすので、後ろのブロックが確定できる
   });

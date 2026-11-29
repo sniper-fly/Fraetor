@@ -87,3 +87,37 @@ class TestDynamicTimeout:
         repo.update(DynamicSettings(proofread_timeout_sec=0.3))
 
         assert await use_case.execute("B") == ("校正済み:B", True)
+
+
+class TestTimeoutArgument:
+    async def test_given_timeout_overrides_setting(self) -> None:
+        """渡したタイムアウトが設定値より優先される (画面の写しの値で校正する)。
+
+        所要 0.05 秒の校正器に対し、設定は十分長いまま、引数だけを短くすると
+        打ち切られ、設定は短いまま引数を長くすると成功する。
+        """
+
+        async def slow_proofread(text: str) -> str:
+            await asyncio.sleep(0.05)
+            return "校正済み:" + text
+
+        mock_proofreader = AsyncMock()
+        mock_proofreader.proofread.side_effect = slow_proofread
+        long_setting = ProofreadTextUseCase(
+            mock_proofreader,
+            settings_repository=InMemorySettingsRepository(
+                DynamicSettings(proofread_timeout_sec=10)
+            ),
+        )
+        short_setting = ProofreadTextUseCase(
+            mock_proofreader,
+            settings_repository=InMemorySettingsRepository(
+                DynamicSettings(proofread_timeout_sec=0.01)
+            ),
+        )
+
+        assert await long_setting.execute("A", timeout_sec=0.01) == ("A", False)
+        assert await short_setting.execute("B", timeout_sec=0.3) == (
+            "校正済み:B",
+            True,
+        )

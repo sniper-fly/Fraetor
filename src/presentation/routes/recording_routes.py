@@ -72,3 +72,18 @@ async def retry_session(session_id: str, request: Request) -> dict[str, bool]:
         request.app.state.recording_session_service
     )
     return {"accepted": await recording_session_service.retry_session(session_id)}
+
+
+@router.post("/api/sessions/{session_id}/cancel")
+async def cancel_session(session_id: str, request: Request) -> dict[str, bool]:
+    """録音中・送信中のカードを中止する (応答待ちの通信は待たずに見捨てる)。
+
+    受け付けたかどうかだけを返す。中止したカードは止まったカードになり、
+    `transcription_stalled {error_kind: "cancelled"}` と `session_end` が SSE で
+    配信される。送り終えたカード・止まったカード・未知のセッションは
+    受け付けない (`accepted=false`)。
+    """
+    recording_session_service: RecordingSessionService = (
+        request.app.state.recording_session_service
+    )
+    return {"accepted": await recording_session_service.cancel_session(session_id)}

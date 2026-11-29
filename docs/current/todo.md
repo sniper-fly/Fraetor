@@ -34,15 +34,15 @@ spec.md と `.claude/plans/stt-v060-library-deviations.md` が食い違う箇所
 目的: 中止 API と校正 API の `timeout_sec` を足し、画面を新しい SSE とカード単位の写しに合わせる。
 ブラウザ E2E のテストコードもここで書く(実行はしない)。
 
-- [ ] `src/presentation/routes/recording_routes.py`  # `POST /api/sessions/{session_id}/cancel` → `{"accepted": bool}`
-- [ ] `tests/presentation/routes/test_recording_routes.py`  # 中止の受付可否
-- [ ] `src/proofreading/application/proofread_text_use_case.py`  # `execute(text, *, timeout_sec=None)`
-- [ ] `src/presentation/routes/proofread_routes.py`・`src/presentation/schemas/`  # 任意の `timeout_sec`
-- [ ] `tests/proofreading/application/test_proofread_text_use_case.py`
-- [ ] `tests/presentation/routes/test_proofread_routes.py`
-- [ ] `src/templates/index.html`  # 宛先キーごとの確定順、カード作成時の校正の写し(手動再試行で写し直し)、[中止]ボタンと「中止しました」(エラートーストなし)、`recognized` の `chunk_index`、理由 `cancelled`→「中止」
-- [ ] `tests/presentation/routes/test_page_routes.py`  # 画面の変更に関わる既存の検証があれば追従
-- [ ] `tests/e2e/test_browser_ui.py`  # 別タブ宛てが待たされない・同じタブ宛ては待つ・宛先なしは録音順・中止表示・校正オフの後でも録音開始時の設定で校正
+- [x] `src/presentation/routes/recording_routes.py`  # `POST /api/sessions/{session_id}/cancel` → `{"accepted": bool}`
+- [x] `tests/presentation/routes/test_recording_routes.py`  # 中止の受付可否
+- [x] `src/proofreading/application/proofread_text_use_case.py`  # `execute(text, *, timeout_sec=None)`
+- [x] `src/presentation/routes/proofread_routes.py`・`src/presentation/schemas/`  # 任意の `timeout_sec`
+- [x] `tests/proofreading/application/test_proofread_text_use_case.py`
+- [x] `tests/presentation/routes/test_proofread_routes.py`
+- [x] `src/templates/index.html`  # 宛先キーごとの確定順、カード作成時の校正の写し(手動再試行で写し直し)、[中止]ボタンと「中止しました」(エラートーストなし)、`recognized` の `chunk_index`、理由 `cancelled`→「中止」
+- [x] `tests/presentation/routes/test_page_routes.py`  # 画面の変更に関わる既存の検証があれば追従
+- [x] `tests/e2e/test_browser_ui.py`  # 別タブ宛てが待たされない・同じタブ宛ては待つ・宛先なしは録音順・中止表示・校正オフの後でも録音開始時の設定で校正
 
 ## phase3: 実クラウド E2E のテストコードと docs
 目的: 実 MAI / Vertex の E2E を新しい構成に合わせ、設計文書と issue を実装に揃える(E2E の実行はしない)。

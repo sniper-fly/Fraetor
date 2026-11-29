@@ -34,7 +34,17 @@ class TestProofread:
         response = client.post("/api/proofread", json={"text": "元のテキスト"})
 
         assert response.json() == {"text": "校正済みテキスト", "proofread": True}
-        mock_use_case.execute.assert_called_once_with("元のテキスト")
+        mock_use_case.execute.assert_called_once_with("元のテキスト", timeout_sec=None)
+
+    def test_passes_timeout_sec(self, client: TestClient) -> None:
+        """画面が渡したタイムアウト (カード作成時の写し) をユースケースへ渡す。"""
+        mock_use_case = AsyncMock()
+        mock_use_case.execute.return_value = ("校正済みテキスト", True)
+        client.app.state.proofread_text_use_case = mock_use_case  # type: ignore[attr-defined]
+
+        client.post("/api/proofread", json={"text": "元のテキスト", "timeout_sec": 7.5})
+
+        mock_use_case.execute.assert_called_once_with("元のテキスト", timeout_sec=7.5)
 
     def test_returns_original_on_error(self, client: TestClient) -> None:
         """校正失敗時に元テキストが返される。"""
