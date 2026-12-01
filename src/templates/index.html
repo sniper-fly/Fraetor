@@ -224,7 +224,7 @@ function showToast(message, isError = false) {
   clearTimeout(copyToastTimeoutId);
   copyToastTimeoutId = setTimeout(() => {
     toast.classList.add('opacity-0');
-  }, isError ? 6000 : 1500);
+  }, isError ? 8000 : 4000);
 }
 
 async function copyToClipboard(text, message = 'コピーしました') {
